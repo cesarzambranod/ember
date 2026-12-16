@@ -1,0 +1,24 @@
+[package]
+name = "ember"
+version = "0.1.0"
+edition = "2021"
+description = "Redis-inspired, shard-partitioned in-memory engine in Rust (tokio) with RESP framing, TTL expiration and atomic counters."
+license = "MIT"
+
+[dependencies]
+bytes = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tokio-util = "0.7"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["full", "test-util"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+
+# tokio-util entra en T0.1 pero se usa por primera vez en H5 (CancellationToken),
+# asi que el aviso de "unused dependency" es esperado durante el bootstrap.
+[lints.cargo]
+unused_dependencies = "allow"
