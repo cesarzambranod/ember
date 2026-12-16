@@ -16,12 +16,21 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use tokio::task::JoinHandle;
+use tokio::time::MissedTickBehavior;
+use tokio_util::sync::CancellationToken;
 
 /// Offset inicial de FNV-1a de 64 bits.
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 
 /// Prima de FNV-1a de 64 bits.
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+/// Presupuesto de inspecciones de claves por shard y tick del barrido.
+///
+/// El coste por tick es O(MAX_SAMPLES_PER_TICK) inspecciones por shard, nunca
+/// O(keyspace) (RF-04.3, RNF-01.3).
+pub const MAX_SAMPLES_PER_TICK: usize = 32;
 
 /// Reloj inyectable del store.
 ///
@@ -55,6 +64,31 @@ impl Entry {
     /// Indica si la entrada ya expiro en el instante `now`.
     fn is_expired(&self, now: Instant) -> bool {
         matches!(self.expires_at, Some(expires_at) if now >= expires_at)
+    }
+}
+
+/// Estado de expiracion de una clave.
+///
+/// El TTL tiene tres estados: la clave no existe, la clave existe sin TTL y la
+/// clave existe con un plazo restante. Un Option<Duration> no puede expresar los
+/// tres, asi que el store los hace explicitos.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ttl {
+    /// La clave no existe (o ya expiro).
+    Missing,
+    /// La clave existe pero no tiene TTL: nunca expira.
+    NoExpiry,
+    /// La clave expira dentro de este plazo.
+    ExpiresIn(Duration),
+}
+
+impl Ttl {
+    /// El plazo restante, si la clave tiene TTL.
+    pub fn remaining(self) -> Option<Duration> {
+        match self {
+            Ttl::ExpiresIn(remaining) => Some(remaining),
+            Ttl::Missing | Ttl::NoExpiry => None,
+        }
     }
 }
 
@@ -155,6 +189,126 @@ impl EmberStore {
         shard.data.contains_key(key)
     }
 
+    /// Plazo restante de una clave, con su estado de expiracion.
+    fn remaining(&self, key: &[u8]) -> Ttl {
+        let now = self.clock.now();
+        let mut shard = lock_shard(self.shard_for(key));
+        purge_expired(&mut shard, key, now);
+        match shard.data.get(key) {
+            None => Ttl::Missing,
+            Some(entry) => match entry.expires_at {
+                None => Ttl::NoExpiry,
+                Some(expires_at) => Ttl::ExpiresIn(expires_at.saturating_duration_since(now)),
+            },
+        }
+    }
+
+    /// Segundos restantes de una clave, redondeados al entero mas cercano.
+    ///
+    /// Igual que Redis: con 1.5 s restantes se reportan 2 (RF-04.10).
+    pub fn ttl(&self, key: &[u8]) -> Ttl {
+        match self.remaining(key) {
+            Ttl::ExpiresIn(remaining) => Ttl::ExpiresIn(round_to_seconds(remaining)),
+            other => other,
+        }
+    }
+
+    /// Milisegundos restantes de una clave, como el PTTL de Redis.
+    pub fn pttl(&self, key: &[u8]) -> Ttl {
+        match self.remaining(key) {
+            Ttl::ExpiresIn(remaining) => Ttl::ExpiresIn(truncate_to_millis(remaining)),
+            other => other,
+        }
+    }
+
+    /// Aplica un TTL a una clave existente.
+    ///
+    /// Devuelve false si la clave no existe (o ya expiro). Con un TTL de cero la
+    /// clave se elimina (RF-02.14); los TTL negativos se resuelven en la capa
+    /// de comandos, porque Duration no admite valores negativos.
+    pub fn expire(&self, key: &[u8], ttl: Duration) -> bool {
+        let now = self.clock.now();
+        let mut shard = lock_shard(self.shard_for(key));
+        purge_expired(&mut shard, key, now);
+        let key_bytes = match shard.data.get_key_value(key) {
+            Some((stored, _)) => stored.clone(),
+            None => return false,
+        };
+        if ttl.is_zero() {
+            shard.data.remove(key);
+            shard.ttl_keys.remove(key);
+            return true;
+        }
+        let expires_at = now + ttl;
+        if let Some(entry) = shard.data.get_mut(key) {
+            entry.expires_at = Some(expires_at);
+        }
+        shard.ttl_keys.insert(key_bytes);
+        true
+    }
+
+    /// Barreja un shard con el presupuesto MAX_SAMPLES_PER_TICK.
+    ///
+    /// Devuelve cuantas claves expiraron. El presupuesto acota las
+    /// inspecciones de claves por llamada, no el recorrido de buckets del
+    /// indice (L-2). Un shard inexistente no hace nada.
+    pub fn sweep_shard(&self, shard: usize) -> usize {
+        let Some(mutex) = self.shards.get(shard) else {
+            return 0;
+        };
+        let now = self.clock.now();
+        let mut guard = lock_shard(mutex);
+        let candidatas: Vec<Bytes> = guard
+            .ttl_keys
+            .iter()
+            .take(MAX_SAMPLES_PER_TICK)
+            .cloned()
+            .collect();
+        let mut expiradas = 0;
+        for key in candidatas {
+            let expiro = guard
+                .data
+                .get(&key)
+                .is_some_and(|entry| entry.is_expired(now));
+            if expiro {
+                guard.data.remove(&key);
+                guard.ttl_keys.remove(&key);
+                expiradas += 1;
+            }
+        }
+        expiradas
+    }
+
+    /// Lanza un sweeper por shard y devuelve los handles de las tareas.
+    ///
+    /// Cada sweeper barre su shard en cada tick. Los ticks atrasados no se
+    /// acumulan: el intervalo usa MissedTickBehavior::Skip (RF-04.4). Las
+    /// tareas terminan cuando se cancela el token (RF-06.14).
+    pub fn start_active_expiration(
+        self: &Arc<Self>,
+        interval: Duration,
+        token: CancellationToken,
+    ) -> Vec<JoinHandle<()>> {
+        let mut handles = Vec::with_capacity(self.shards.len());
+        for shard in 0..self.shards.len() {
+            let store = Arc::clone(self);
+            let token = token.clone();
+            handles.push(tokio::spawn(async move {
+                let mut ticker = tokio::time::interval(interval);
+                ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+                loop {
+                    tokio::select! {
+                        _ = token.cancelled() => break,
+                        _ = ticker.tick() => {
+                            let _ = store.sweep_shard(shard);
+                        }
+                    }
+                }
+            }));
+        }
+        handles
+    }
+
     /// Shard al que pertenece una clave.
     fn shard_for(&self, key: &[u8]) -> &Mutex<Shard> {
         &self.shards[self.shard_index(key)]
@@ -192,6 +346,21 @@ fn purge_expired(shard: &mut Shard, key: &[u8], now: Instant) {
         shard.data.remove(key);
         shard.ttl_keys.remove(key);
     }
+}
+
+/// Redondea el plazo restante al segundo mas cercano, como Redis.
+///
+/// Redis calcula (milisegundos + 500) / 1000 (RF-04.10).
+fn round_to_seconds(remaining: Duration) -> Duration {
+    let millis = remaining.as_millis().saturating_add(500);
+    let seconds = millis / 1000;
+    Duration::from_secs(u64::try_from(seconds).unwrap_or(u64::MAX))
+}
+
+/// Trunca el plazo restante a milisegundos, como el PTTL de Redis.
+fn truncate_to_millis(remaining: Duration) -> Duration {
+    let millis = remaining.as_millis();
+    Duration::from_millis(u64::try_from(millis).unwrap_or(u64::MAX))
 }
 
 #[cfg(test)]
@@ -517,5 +686,282 @@ mod tests {
             store.get(b"k").map(|value| value.to_vec()),
             Some(vec![0x00, 0xff, 0xfe])
         );
+    }
+
+    // ------------------------------------------------------ T3.1 ttl y expire
+
+    #[test]
+    fn ttl_de_una_clave_sin_ttl_devuelve_no_expiry() {
+        let store = EmberStore::new(2);
+        store.set(Bytes::from_static(b"k"), Bytes::from_static(b"v"), None);
+        assert_eq!(store.ttl(b"k"), Ttl::NoExpiry);
+        assert_eq!(store.pttl(b"k"), Ttl::NoExpiry);
+    }
+
+    #[test]
+    fn ttl_de_una_clave_inexistente_devuelve_missing() {
+        let store = EmberStore::new(2);
+        assert_eq!(store.ttl(b"no-existe"), Ttl::Missing);
+        assert_eq!(store.pttl(b"no-existe"), Ttl::Missing);
+    }
+
+    #[test]
+    fn ttl_devuelve_el_plazo_restante() {
+        let clock = Arc::new(ManualClock::new());
+        let store = EmberStore::with_clock(2, clock.clone());
+        store.set(
+            Bytes::from_static(b"k"),
+            Bytes::from_static(b"v"),
+            Some(Duration::from_secs(60)),
+        );
+        clock.advance(Duration::from_secs(10));
+        assert_eq!(store.ttl(b"k"), Ttl::ExpiresIn(Duration::from_secs(50)));
+        assert_eq!(
+            store.pttl(b"k"),
+            Ttl::ExpiresIn(Duration::from_millis(50_000))
+        );
+    }
+
+    #[test]
+    fn ttl_redondea_al_entero_mas_cercano_como_redis() {
+        let clock = Arc::new(ManualClock::new());
+        let store = EmberStore::with_clock(2, clock.clone());
+        store.set(
+            Bytes::from_static(b"k"),
+            Bytes::from_static(b"v"),
+            Some(Duration::from_secs(60)),
+        );
+        clock.advance(Duration::from_millis(58_500));
+        // Quedan 1.5 s: Redis reporta 2, porque calcula (1500 + 500) / 1000.
+        assert_eq!(store.ttl(b"k"), Ttl::ExpiresIn(Duration::from_secs(2)));
+        assert_eq!(
+            store.pttl(b"k"),
+            Ttl::ExpiresIn(Duration::from_millis(1_500))
+        );
+    }
+
+    #[test]
+    fn una_clave_expirada_no_tiene_ttl() {
+        let clock = Arc::new(ManualClock::new());
+        let store = EmberStore::with_clock(2, clock.clone());
+        store.set(
+            Bytes::from_static(b"k"),
+            Bytes::from_static(b"v"),
+            Some(Duration::from_secs(10)),
+        );
+        clock.advance(Duration::from_secs(11));
+        assert_eq!(store.ttl(b"k"), Ttl::Missing);
+        assert_eq!(store.pttl(b"k"), Ttl::Missing);
+    }
+
+    #[test]
+    fn expire_sobre_una_clave_inexistente_devuelve_false() {
+        let store = EmberStore::new(2);
+        assert!(!store.expire(b"no-existe", Duration::from_secs(30)));
+    }
+
+    #[test]
+    fn expire_aplica_el_ttl_a_una_clave_existente() {
+        let clock = Arc::new(ManualClock::new());
+        let store = EmberStore::with_clock(2, clock.clone());
+        let key = Bytes::from_static(b"k");
+        store.set(key.clone(), Bytes::from_static(b"v"), None);
+        assert!(store.expire(&key, Duration::from_secs(30)));
+        clock.advance(Duration::from_secs(29));
+        assert!(store.exists(&key));
+        clock.advance(Duration::from_secs(2));
+        assert!(!store.exists(&key));
+    }
+
+    #[test]
+    fn expire_agrega_la_clave_al_indice_de_ttl() {
+        let store = EmberStore::new(2);
+        let key = Bytes::from_static(b"k");
+        store.set(key.clone(), Bytes::from_static(b"v"), None);
+        assert!(store.expire(&key, Duration::from_secs(30)));
+        let shard = store.shard_index(&key);
+        let guard = lock_shard(&store.shards[shard]);
+        assert!(guard.ttl_keys.contains(&key));
+    }
+
+    #[test]
+    fn expire_con_ttl_cero_borra_la_clave() {
+        let store = EmberStore::new(2);
+        let key = Bytes::from_static(b"k");
+        store.set(
+            key.clone(),
+            Bytes::from_static(b"v"),
+            Some(Duration::from_secs(60)),
+        );
+        assert!(store.expire(&key, Duration::ZERO));
+        assert!(!store.exists(&key));
+        let shard = store.shard_index(&key);
+        let guard = lock_shard(&store.shards[shard]);
+        assert!(!guard.ttl_keys.contains(&key));
+    }
+
+    #[test]
+    fn expire_preserva_el_valor() {
+        let store = EmberStore::new(2);
+        let key = Bytes::from_static(b"k");
+        store.set(key.clone(), Bytes::from_static(b"v"), None);
+        assert!(store.expire(&key, Duration::from_secs(30)));
+        assert_eq!(
+            store.get(&key).map(|value| value.to_vec()),
+            Some(b"v".to_vec())
+        );
+    }
+
+    // ------------------------------------------------------ T3.3 barrido acotado
+
+    #[test]
+    fn sweep_shard_respeta_el_presupuesto_de_inspecciones() {
+        let clock = Arc::new(ManualClock::new());
+        let store = EmberStore::with_clock(1, clock.clone());
+        for index in 0..100 {
+            store.set(
+                Bytes::from(format!("k{index}")),
+                Bytes::from_static(b"v"),
+                Some(Duration::from_secs(1)),
+            );
+        }
+        clock.advance(Duration::from_secs(2));
+        let expiradas = store.sweep_shard(0);
+        assert!(expiradas <= MAX_SAMPLES_PER_TICK);
+        assert!(expiradas > 0);
+    }
+
+    #[test]
+    fn sweep_shard_borra_del_mapa_y_del_indice() {
+        let clock = Arc::new(ManualClock::new());
+        let store = EmberStore::with_clock(1, clock.clone());
+        let key = Bytes::from_static(b"k");
+        store.set(
+            key.clone(),
+            Bytes::from_static(b"v"),
+            Some(Duration::from_secs(1)),
+        );
+        clock.advance(Duration::from_secs(2));
+        assert_eq!(store.sweep_shard(0), 1);
+        let guard = lock_shard(&store.shards[0]);
+        assert!(!guard.data.contains_key(&key));
+        assert!(!guard.ttl_keys.contains(&key));
+    }
+
+    #[test]
+    fn sweep_shard_drena_el_shard_con_varios_pases() {
+        let clock = Arc::new(ManualClock::new());
+        let store = EmberStore::with_clock(1, clock.clone());
+        for index in 0..100 {
+            store.set(
+                Bytes::from(format!("k{index}")),
+                Bytes::from_static(b"v"),
+                Some(Duration::from_secs(1)),
+            );
+        }
+        clock.advance(Duration::from_secs(2));
+        let mut total = 0;
+        for _ in 0..10 {
+            total += store.sweep_shard(0);
+        }
+        assert_eq!(total, 100);
+        let guard = lock_shard(&store.shards[0]);
+        assert!(guard.ttl_keys.is_empty());
+        assert!(guard.data.is_empty());
+    }
+
+    #[test]
+    fn sweep_shard_no_toca_las_claves_vivas() {
+        let clock = Arc::new(ManualClock::new());
+        let store = EmberStore::with_clock(1, clock.clone());
+        let key = Bytes::from_static(b"viva");
+        store.set(
+            key.clone(),
+            Bytes::from_static(b"v"),
+            Some(Duration::from_secs(600)),
+        );
+        assert_eq!(store.sweep_shard(0), 0);
+        assert!(store.exists(&key));
+    }
+
+    #[test]
+    fn sweep_shard_de_un_shard_inexistente_no_hace_nada() {
+        let store = EmberStore::new(2);
+        assert_eq!(store.sweep_shard(999), 0);
+    }
+
+    #[test]
+    fn sweep_shard_solo_toca_su_propio_shard() {
+        let clock = Arc::new(ManualClock::new());
+        let store = EmberStore::with_clock(2, clock.clone());
+        let key = Bytes::from_static(b"k");
+        let shard = store.shard_index(&key);
+        store.set(
+            key.clone(),
+            Bytes::from_static(b"v"),
+            Some(Duration::from_secs(1)),
+        );
+        clock.advance(Duration::from_secs(2));
+        let otro = (shard + 1) % 2;
+        assert_eq!(store.sweep_shard(otro), 0);
+        assert_eq!(store.sweep_shard(shard), 1);
+    }
+
+    // ------------------------------------------------ T3.4 expiracion activa
+
+    #[tokio::test]
+    async fn start_active_expiration_lanza_una_tarea_por_shard() {
+        let store = Arc::new(EmberStore::new(3));
+        let token = CancellationToken::new();
+        let handles = store.start_active_expiration(Duration::from_millis(50), token.clone());
+        assert_eq!(handles.len(), 3);
+        token.cancel();
+        for handle in handles {
+            let salida = tokio::time::timeout(Duration::from_secs(2), handle).await;
+            assert!(salida.is_ok());
+        }
+    }
+
+    #[tokio::test]
+    async fn las_tareas_terminan_al_cancelar_el_token() {
+        let store = Arc::new(EmberStore::new(2));
+        let token = CancellationToken::new();
+        // Intervalo largo: laCancelacion es la unica salida posible.
+        let handles = store.start_active_expiration(Duration::from_secs(3600), token.clone());
+        token.cancel();
+        for handle in handles {
+            let salida = tokio::time::timeout(Duration::from_secs(2), handle).await;
+            assert!(salida.is_ok());
+        }
+    }
+
+    #[tokio::test]
+    async fn el_barrido_activo_expira_las_claves() {
+        let store = Arc::new(EmberStore::new(1));
+        let token = CancellationToken::new();
+        let handles = store.start_active_expiration(Duration::from_millis(10), token.clone());
+        let key = Bytes::from_static(b"k");
+        store.set(
+            key.clone(),
+            Bytes::from_static(b"v"),
+            Some(Duration::from_millis(50)),
+        );
+
+        // Convergencia con margen amplio: la clave tiene que expirar sola.
+        let mut expiro = false;
+        for _ in 0..200 {
+            if !store.exists(&key) {
+                expiro = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(expiro, "la clave debia expirar por barrido activo");
+
+        token.cancel();
+        for handle in handles {
+            let salida = tokio::time::timeout(Duration::from_secs(2), handle).await;
+            assert!(salida.is_ok());
+        }
     }
 }

@@ -18,7 +18,3 @@ tokio = { version = "1", features = ["full", "test-util"] }
 unsafe_code = "forbid"
 missing_debug_implementations = "warn"
 
-# tokio-util entra en T0.1 pero se usa por primera vez en H5 (CancellationToken),
-# asi que el aviso de "unused dependency" es esperado durante el bootstrap.
-[lints.cargo]
-unused_dependencies = "allow"
