@@ -1,4 +1,536 @@
 //! Framing RESP incremental y encoders de respuesta.
 //!
-//! Implementado en la historia H2 del plan `specs/stories.md`.
+//! El parser es **incremental**: se llama una vez por cada lectura del socket y
+//! devuelve `Ok(None)` mientras el frame esté incompleto, sin
+//! consumir ni un byte del buffer. Solo cuando el frame está completo consume
+//! exactamente sus bytes con `split_to` (RF-01.3).
+//!
+//! Formato aceptado: array de bulk strings, `*<n>\r\n` seguido de `n` bulk strings
+//! `$<len>\r\n<bytes>\r\n` (RF-01.1). No se aceptan comandos inline.
+//!
 //! No conoce el store ni la semántica de los comandos.
+
+use bytes::{BufMut, Bytes, BytesMut};
+
+use crate::error::EmberError;
+
+/// Longitud máxima declarada de un bulk string (64 MiB).
+///
+/// Un bulk que declare más se rechaza **antes** de leer o reservar el payload
+/// (RF-01.11).
+pub const MAX_BULK_LEN: usize = 64 * 1024 * 1024;
+
+/// Longitud máxima de una línea de cabecera (`*<n>\r\n` o `$<len>\r\n`).
+///
+/// Es una salvaguarda de seguridad: sin ella, un cliente podría acumular
+/// dígitos indefinidamente en el buffer esperando un `\r\n` que nunca llega.
+const MAX_HEADER_LEN: usize = 64;
+
+/// Codifica una simple string: `+<texto>\r\n`.
+///
+/// Con `"OK"` produce `+OK\r\n` (RF-01.8).
+pub fn encode_simple_string(value: &str) -> Bytes {
+    let mut out = BytesMut::with_capacity(value.len() + 3);
+    out.put_u8(b'+');
+    out.put_slice(value.as_bytes());
+    out.put_slice(b"\r\n");
+    out.freeze()
+}
+
+/// Codifica un bulk string: `$<len>\r\n<bytes>\r\n`.
+///
+/// El payload es binario seguro: se copia byte a byte, sin interpretación (RF-01.9).
+pub fn encode_bulk(value: &[u8]) -> Bytes {
+    let mut out = BytesMut::with_capacity(value.len() + 16);
+    out.put_u8(b'$');
+    push_u64(&mut out, value.len() as u64);
+    out.put_slice(b"\r\n");
+    out.put_slice(value);
+    out.put_slice(b"\r\n");
+    out.freeze()
+}
+
+/// Codifica un bulk nil: `$-1\r\n` (RF-01.8).
+pub fn encode_bulk_nil() -> Bytes {
+    Bytes::from_static(b"$-1\r\n")
+}
+
+/// Codifica un entero: `:<i64>\r\n` (RF-01.8).
+pub fn encode_integer(value: i64) -> Bytes {
+    let mut out = BytesMut::with_capacity(21);
+    out.put_u8(b':');
+    push_i64(&mut out, value);
+    out.put_slice(b"\r\n");
+    out.freeze()
+}
+
+/// Codifica un error: `-ERR <mensaje>\r\n` (RF-01.8).
+pub fn encode_error(message: &str) -> Bytes {
+    let mut out = BytesMut::with_capacity(message.len() + 8);
+    out.put_slice(b"-ERR ");
+    out.put_slice(message.as_bytes());
+    out.put_slice(b"\r\n");
+    out.freeze()
+}
+
+/// Intenta parsear un array de bulk strings desde el principio del buffer.
+///
+/// - `Ok(None)`: el frame está incompleto; **no se consume nada** y el
+///   llamador debe leer más bytes del socket (RF-01.2, RF-01.3).
+/// - `Ok(Some(args))`: el frame estaba completo; se consumieron
+///   exactamente sus bytes y el resto del buffer queda intacto.
+/// - `Err`: el frame está malformado (RF-01.4, RF-01.5, RF-01.11).
+pub fn try_parse_array_of_bulk_strings(
+    buf: &mut BytesMut,
+) -> Result<Option<Vec<Bytes>>, EmberError> {
+    match scan_array(buf)? {
+        None => Ok(None),
+        Some(Frame { consumed, elements }) => {
+            let frame = buf.split_to(consumed).freeze();
+            let args = elements
+                .into_iter()
+                .map(|(start, len)| frame.slice(start..start + len))
+                .collect();
+            Ok(Some(args))
+        }
+    }
+}
+
+/// Frame completo, todavía sin consumir del buffer.
+struct Frame {
+    /// Cantidad de bytes que ocupa el frame.
+    consumed: usize,
+    /// Posición de inicio y largo del payload de cada elemento.
+    elements: Vec<(usize, usize)>,
+}
+
+/// Escanea el frame al principio de `buf` sin modificarlo.
+///
+/// Devuelve `None` si falta parte del frame, para que el llamador pueda
+/// seguir acumulando bytes.
+fn scan_array(buf: &[u8]) -> Result<Option<Frame>, EmberError> {
+    if buf.is_empty() {
+        return Ok(None);
+    }
+    if buf[0] != b'*' {
+        return Err(EmberError::Protocol(format!(
+            "prefijo desconocido: {}",
+            describe_byte(buf[0])
+        )));
+    }
+
+    let header_end = match find_crlf(buf, 1) {
+        Some(pos) => pos,
+        None => {
+            if buf.len() - 1 > MAX_HEADER_LEN {
+                return Err(EmberError::Protocol(
+                    "cabecera de array demasiado larga".to_string(),
+                ));
+            }
+            return Ok(None);
+        }
+    };
+    if header_end - 1 > MAX_HEADER_LEN {
+        return Err(EmberError::Protocol(
+            "cabecera de array demasiado larga".to_string(),
+        ));
+    }
+
+    let count = parse_count(&buf[1..header_end])?;
+    let mut pos = header_end + 2;
+    let mut elements: Vec<(usize, usize)> = Vec::new();
+
+    for index in 0..count {
+        if pos >= buf.len() {
+            return Ok(None);
+        }
+        if buf[pos] != b'$' {
+            return Err(EmberError::Protocol(format!(
+                "prefijo de elemento {index} desconocido: {}",
+                describe_byte(buf[pos])
+            )));
+        }
+
+        let element_end = match find_crlf(buf, pos + 1) {
+            Some(found) => found,
+            None => {
+                if buf.len() - pos > MAX_HEADER_LEN {
+                    return Err(EmberError::Protocol(
+                        "cabecera de bulk string demasiado larga".to_string(),
+                    ));
+                }
+                return Ok(None);
+            }
+        };
+        if element_end - pos > MAX_HEADER_LEN {
+            return Err(EmberError::Protocol(
+                "cabecera de bulk string demasiado larga".to_string(),
+            ));
+        }
+
+        let len = parse_count(&buf[pos + 1..element_end])?;
+        if len > MAX_BULK_LEN as u64 {
+            // Se rechaza antes de leer o reservar el payload (RF-01.11).
+            return Err(EmberError::Protocol(format!(
+                "bulk string demasiado largo: {len} bytes (maximo {MAX_BULK_LEN})"
+            )));
+        }
+
+        let data_start = element_end + 2;
+        let data_end = data_start + len as usize;
+        if buf.len() < data_end + 2 {
+            // Payload o terminador todavía incompletos.
+            return Ok(None);
+        }
+        if &buf[data_end..data_end + 2] != b"\r\n" {
+            return Err(EmberError::Protocol(
+                "bulk string sin terminador CRLF".to_string(),
+            ));
+        }
+
+        elements.push((data_start, len as usize));
+        pos = data_end + 2;
+    }
+
+    Ok(Some(Frame {
+        consumed: pos,
+        elements,
+    }))
+}
+
+/// Busca el inicio del `\r\n` a partir de `from`.
+fn find_crlf(buf: &[u8], from: usize) -> Option<usize> {
+    let mut index = from;
+    while index + 1 < buf.len() {
+        if buf[index] == b'\r' && buf[index + 1] == b'\n' {
+            return Some(index);
+        }
+        index += 1;
+    }
+    None
+}
+
+/// Parsea la longitud decimal de una cabecera.
+///
+/// Rechaza longitud ausente, negativa, no numérica y fuera de rango (RF-01.4).
+fn parse_count(digits: &[u8]) -> Result<u64, EmberError> {
+    if digits.is_empty() {
+        return Err(EmberError::Protocol("longitud ausente".to_string()));
+    }
+    if digits[0] == b'-' {
+        return Err(EmberError::Protocol("longitud negativa".to_string()));
+    }
+    let mut value: u64 = 0;
+    for &byte in digits {
+        if !byte.is_ascii_digit() {
+            return Err(EmberError::Protocol(format!(
+                "longitud no numerica: {}",
+                String::from_utf8_lossy(digits)
+            )));
+        }
+        value = value
+            .checked_mul(10)
+            .and_then(|acc| acc.checked_add(u64::from(byte - b'0')))
+            .ok_or_else(|| EmberError::Protocol("longitud fuera de rango".to_string()))?;
+    }
+    Ok(value)
+}
+
+/// Escribe un entero sin signo en decimal, sin reservar un `String` intermedio.
+fn push_u64(buf: &mut BytesMut, mut value: u64) {
+    let mut digits = [0u8; 20];
+    let mut index = digits.len();
+    loop {
+        index -= 1;
+        digits[index] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    buf.put_slice(&digits[index..]);
+}
+
+/// Escribe un entero con signo en decimal.
+fn push_i64(buf: &mut BytesMut, value: i64) {
+    if value < 0 {
+        buf.put_u8(b'-');
+    }
+    push_u64(buf, value.unsigned_abs());
+}
+
+/// Describe un byte para los mensajes de error de protocolo.
+fn describe_byte(byte: u8) -> String {
+    if byte.is_ascii_graphic() {
+        format!("'{}'", byte as char)
+    } else {
+        format!("0x{byte:02x}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bytes_of(value: &Bytes) -> &[u8] {
+        value.as_ref()
+    }
+
+    /// Parsea sobre un buffer propio y devuelve el resultado junto al buffer restante.
+    fn parse(data: &[u8]) -> (Result<Option<Vec<Bytes>>, EmberError>, BytesMut) {
+        let mut buf = BytesMut::from(data);
+        let outcome = try_parse_array_of_bulk_strings(&mut buf);
+        (outcome, buf)
+    }
+
+    fn args_of(data: &[u8]) -> Option<Vec<Vec<u8>>> {
+        match parse(data).0 {
+            Ok(Some(args)) => Some(args.iter().map(|arg| arg.to_vec()).collect()),
+            _ => None,
+        }
+    }
+
+    // ---------------------------------------------------------------- encoders
+
+    #[test]
+    fn encode_simple_string_devuelve_ok() {
+        assert_eq!(bytes_of(&encode_simple_string("OK")), b"+OK\r\n");
+    }
+
+    #[test]
+    fn encode_simple_string_devuelve_pong() {
+        assert_eq!(bytes_of(&encode_simple_string("PONG")), b"+PONG\r\n");
+    }
+
+    #[test]
+    fn encode_bulk_arma_longitud_y_payload() {
+        assert_eq!(bytes_of(&encode_bulk(b"hello")), b"$5\r\nhello\r\n");
+    }
+
+    #[test]
+    fn encode_bulk_vacio_arma_longitud_cero() {
+        assert_eq!(bytes_of(&encode_bulk(b"")), b"$0\r\n\r\n");
+    }
+
+    #[test]
+    fn encode_bulk_preserva_payload_no_utf8() {
+        let payload = [0x00u8, 0xff, 0xfe, b'a'];
+        let encoded = encode_bulk(&payload);
+        assert_eq!(bytes_of(&encoded), b"$4\r\n\x00\xff\xfea\r\n");
+    }
+
+    #[test]
+    fn encode_bulk_nil_devuelve_el_sentinel() {
+        assert_eq!(bytes_of(&encode_bulk_nil()), b"$-1\r\n");
+    }
+
+    #[test]
+    fn encode_integer_arma_el_signo() {
+        assert_eq!(bytes_of(&encode_integer(42)), b":42\r\n");
+        assert_eq!(bytes_of(&encode_integer(-7)), b":-7\r\n");
+        assert_eq!(bytes_of(&encode_integer(0)), b":0\r\n");
+    }
+
+    #[test]
+    fn encode_integer_soporta_los_extremos_de_i64() {
+        assert_eq!(
+            bytes_of(&encode_integer(i64::MAX)),
+            b":9223372036854775807\r\n"
+        );
+        assert_eq!(
+            bytes_of(&encode_integer(i64::MIN)),
+            b":-9223372036854775808\r\n"
+        );
+    }
+
+    #[test]
+    fn encode_error_antepone_el_prefijo_err() {
+        assert_eq!(
+            bytes_of(&encode_error("unknown command 'foo'")),
+            b"-ERR unknown command 'foo'\r\n"
+        );
+    }
+
+    // ------------------------------------------------------- frames incompletos
+
+    #[test]
+    fn frame_incompleto_devuelve_none() {
+        let (outcome, buf) = parse(b"*1\r\n");
+        assert!(matches!(outcome, Ok(None)));
+        assert_eq!(buf.as_ref(), b"*1\r\n");
+    }
+
+    #[test]
+    fn payload_incompleto_devuelve_none_y_no_consume() {
+        let (outcome, buf) = parse(b"*1\r\n$5\r\nab");
+        assert!(matches!(outcome, Ok(None)));
+        assert_eq!(buf.as_ref(), b"*1\r\n$5\r\nab");
+    }
+
+    #[test]
+    fn terminador_final_incompleto_devuelve_none() {
+        let (outcome, buf) = parse(b"*1\r\n$5\r\nhello\r");
+        assert!(matches!(outcome, Ok(None)));
+        assert_eq!(buf.as_ref(), b"*1\r\n$5\r\nhello\r");
+    }
+
+    #[test]
+    fn segundo_elemento_ausente_devuelve_none() {
+        let (outcome, buf) = parse(b"*2\r\n$1\r\na\r\n");
+        assert!(matches!(outcome, Ok(None)));
+        assert_eq!(buf.as_ref(), b"*2\r\n$1\r\na\r\n");
+    }
+
+    #[test]
+    fn prefijo_solo_devuelve_none() {
+        let (outcome, buf) = parse(b"*");
+        assert!(matches!(outcome, Ok(None)));
+        assert_eq!(buf.as_ref(), b"*");
+    }
+
+    // --------------------------------------------------------- frames completos
+
+    #[test]
+    fn parsea_array_de_un_elemento() {
+        assert_eq!(
+            args_of(b"*1\r\n$5\r\nhello\r\n"),
+            Some(vec![b"hello".to_vec()])
+        );
+    }
+
+    #[test]
+    fn parsea_array_de_dos_elementos() {
+        assert_eq!(
+            args_of(b"*2\r\n$3\r\nfoo\r\n$3\r\nbar\r\n"),
+            Some(vec![b"foo".to_vec(), b"bar".to_vec()])
+        );
+    }
+
+    #[test]
+    fn array_vacio_devuelve_lista_vacia() {
+        let (outcome, buf) = parse(b"*0\r\n");
+        assert!(matches!(outcome, Ok(Some(args)) if args.is_empty()));
+        assert_eq!(buf.as_ref(), b"");
+    }
+
+    #[test]
+    fn payload_binario_se_preserva_byte_a_byte() {
+        let mut frame = Vec::from(&b"*1\r\n$4\r\n"[..]);
+        frame.extend_from_slice(&[0x00, 0xff, 0x00, 0xfe]);
+        frame.extend_from_slice(b"\r\n");
+        assert_eq!(args_of(&frame), Some(vec![vec![0x00u8, 0xff, 0x00, 0xfe]]));
+    }
+
+    #[test]
+    fn frame_completo_consume_exactamente_su_longitud() {
+        let (outcome, buf) = parse(b"*1\r\n$5\r\nhello\r\n*1\r\n$1\r\na\r\n");
+        assert!(matches!(outcome, Ok(Some(args)) if args.len() == 1));
+        assert_eq!(buf.as_ref(), b"*1\r\n$1\r\na\r\n");
+    }
+
+    #[test]
+    fn alimentacion_byte_a_byte_devuelve_el_frame_al_ultimo_byte() {
+        let frame = b"*2\r\n$3\r\nfoo\r\n$3\r\nbar\r\n";
+        let mut buf = BytesMut::new();
+        for (index, byte) in frame.iter().enumerate() {
+            buf.extend_from_slice(&[*byte]);
+            let last = index + 1 == frame.len();
+            let outcome = try_parse_array_of_bulk_strings(&mut buf);
+            if last {
+                assert!(matches!(outcome, Ok(Some(args)) if args.len() == 2));
+                assert!(buf.is_empty());
+            } else {
+                assert!(matches!(outcome, Ok(None)));
+                assert_eq!(buf.len(), index + 1);
+            }
+        }
+    }
+
+    // ---------------------------------------------------------- frames inválidos
+
+    #[test]
+    fn prefijo_desconocido_es_error() {
+        let (outcome, _) = parse(b"+OK\r\n");
+        assert!(matches!(outcome, Err(EmberError::Protocol(_))));
+    }
+
+    #[test]
+    fn longitud_negativa_en_array_es_error() {
+        let (outcome, _) = parse(b"*-1\r\n");
+        assert!(matches!(outcome, Err(EmberError::Protocol(_))));
+    }
+
+    #[test]
+    fn longitud_negativa_en_bulk_es_error() {
+        let (outcome, _) = parse(b"*1\r\n$-5\r\n");
+        assert!(matches!(outcome, Err(EmberError::Protocol(_))));
+    }
+
+    #[test]
+    fn longitud_no_numerica_es_error() {
+        let (outcome, _) = parse(b"*abc\r\n");
+        assert!(matches!(outcome, Err(EmberError::Protocol(_))));
+    }
+
+    #[test]
+    fn longitud_ausente_es_error() {
+        let (outcome, _) = parse(b"*\r\n");
+        assert!(matches!(outcome, Err(EmberError::Protocol(_))));
+    }
+
+    #[test]
+    fn prefijo_de_elemento_desconocido_es_error() {
+        let (outcome, _) = parse(b"*1\r\n:5\r\n");
+        assert!(matches!(outcome, Err(EmberError::Protocol(_))));
+    }
+
+    #[test]
+    fn bulk_sin_terminador_crlf_es_error() {
+        let (outcome, _) = parse(b"*1\r\n$5\r\nhelloXX");
+        assert!(matches!(outcome, Err(EmberError::Protocol(_))));
+    }
+
+    #[test]
+    fn null_bulk_dentro_de_un_array_es_error() {
+        let (outcome, _) = parse(b"*1\r\n$-1\r\n");
+        assert!(matches!(outcome, Err(EmberError::Protocol(_))));
+    }
+
+    #[test]
+    fn cabecera_demasiado_larga_es_error() {
+        let mut frame = b"*".to_vec();
+        frame.extend(std::iter::repeat_n(b'1', 100));
+        frame.extend_from_slice(b"\r\n");
+        let (outcome, _) = parse(&frame);
+        assert!(matches!(outcome, Err(EmberError::Protocol(_))));
+    }
+
+    #[test]
+    fn error_de_protocolo_no_consume_el_buffer() {
+        let (outcome, buf) = parse(b"+OK\r\n");
+        assert!(matches!(outcome, Err(EmberError::Protocol(_))));
+        assert_eq!(buf.as_ref(), b"+OK\r\n");
+    }
+
+    // ------------------------------------------------------------ MAX_BULK_LEN
+
+    #[test]
+    fn bulk_mayor_que_max_bulk_len_es_error_inmediato() {
+        // El payload no esta en el buffer: el error debe salir igual, sin leerlo.
+        let (outcome, buf) = parse(b"*1\r\n$67108865\r\n");
+        assert!(matches!(outcome, Err(EmberError::Protocol(_))));
+        assert_eq!(buf.as_ref(), b"*1\r\n$67108865\r\n");
+    }
+
+    #[test]
+    fn bulk_igual_a_max_bulk_len_no_es_error() {
+        let (outcome, buf) = parse(b"*1\r\n$67108864\r\n");
+        assert!(matches!(outcome, Ok(None)));
+        assert_eq!(buf.as_ref(), b"*1\r\n$67108864\r\n");
+    }
+
+    #[test]
+    fn max_bulk_len_es_64_mib() {
+        assert_eq!(MAX_BULK_LEN, 64 * 1024 * 1024);
+    }
+}
