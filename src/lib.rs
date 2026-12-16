@@ -11,6 +11,11 @@
 
 #![forbid(unsafe_code)]
 
+// Permite que `tests/support/` use las rutas `ember::...` tanto en los tests de
+// integracion como en los tests unitarios del crate, donde ese modulo se incluye
+// con `#[path = "../tests/support/mod.rs"]`.
+extern crate self as ember;
+
 pub mod commands;
 pub mod error;
 pub mod protocol;
