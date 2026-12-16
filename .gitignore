@@ -26,3 +26,9 @@ rustc-ice-*.txt
 # Documentos de trabajo SDD (specs/): son notas locales de planificación,
 # no código del producto. No se versionan.
 specs/
+
+# local worktrees: un worktree por historia, en .worktrees/
+.worktrees/
+
+# engram local project memory config
+.engram/
