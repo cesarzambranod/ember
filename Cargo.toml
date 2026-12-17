@@ -4,6 +4,12 @@ version = "0.1.0"
 edition = "2021"
 description = "Redis-inspired, shard-partitioned in-memory engine in Rust (tokio) with RESP framing, TTL expiration and atomic counters."
 license = "MIT"
+readme = "README.md"
+repository = "https://github.com/cesarzambranod/ember"
+documentation = "https://docs.rs/ember"
+keywords = ["redis", "cache", "key-value", "resp", "tokio"]
+categories = ["database-implementations", "caching", "network-programming"]
+rust-version = "1.85"
 
 [dependencies]
 bytes = "1"
