@@ -10,6 +10,11 @@
 //! El reloj es inyectable (`Clock`): en produccion corre con `SystemClock` y los
 //! tests usan el `ManualClock` de `tests/support/`, de modo que los tiempos de
 //! expiracion son deterministas y no dependen de `sleep` (RNF-03.1, D-3).
+//!
+//! Los contadores (`incr`/`decr`) son atomicos por shard: leer, parsear y
+//! escribir ocurren bajo el mismo lock, sin ventana de Lost Update (RF-05.1).
+//! Las operaciones multi-clave (`del_many`/`exists_many`) agrupan las claves por
+//! shard: son atomicas dentro de cada shard y no entre shards (RF-03.5, L-1).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -19,6 +24,8 @@ use bytes::Bytes;
 use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
+
+use crate::error::EmberError;
 
 /// Offset inicial de FNV-1a de 64 bits.
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
@@ -90,6 +97,15 @@ impl Ttl {
             Ttl::Missing | Ttl::NoExpiry => None,
         }
     }
+}
+
+/// Operacion de contador a aplicar sobre una clave.
+#[derive(Debug, Clone, Copy)]
+enum CounterOp {
+    /// `INCR`: suma 1.
+    Increment,
+    /// `DECR`: resta 1.
+    Decrement,
 }
 
 /// Un shard: su mapa de claves y su indice de claves con TTL.
@@ -173,9 +189,13 @@ impl EmberStore {
 
     /// Elimina una clave. Devuelve `true` si existia.
     ///
-    /// La clave sale de ambas estructuras: mapa e indice de TTL (RF-04.8).
+    /// La clave sale de ambas estructuras: mapa e indice de TTL (RF-04.8). Una
+    /// clave expirada cuenta como ausente: se purga y el resultado es `false`
+    /// (RF-02.9).
     pub fn del(&self, key: &[u8]) -> bool {
+        let now = self.clock.now();
         let mut shard = lock_shard(self.shard_for(key));
+        purge_expired(&mut shard, key, now);
         let removed = shard.data.remove(key).is_some();
         shard.ttl_keys.remove(key);
         removed
@@ -187,6 +207,67 @@ impl EmberStore {
         let mut shard = lock_shard(self.shard_for(key));
         purge_expired(&mut shard, key, now);
         shard.data.contains_key(key)
+    }
+
+    /// Elimina varias claves y devuelve cuantas se eliminaron.
+    ///
+    /// Las claves se agrupan por shard: cada shard se bloquea una sola vez y sus
+    /// claves se borran de forma atomica dentro de ese shard. La operacion **no**
+    /// es atomica entre shards (RF-03.5, L-1).
+    ///
+    /// Una clave expirada cuenta como ausente (RF-02.9) y una clave repetida se
+    /// elimina una sola vez, como en Redis.
+    pub fn del_many(&self, keys: &[Bytes]) -> usize {
+        let now = self.clock.now();
+        let mut eliminadas = 0;
+        for (shard, indices) in self.group_by_shard(keys) {
+            let mut guard = lock_shard(&self.shards[shard]);
+            for indice in indices {
+                let key = &keys[indice];
+                purge_expired(&mut guard, key, now);
+                if guard.data.remove(key).is_some() {
+                    eliminadas += 1;
+                }
+                guard.ttl_keys.remove(key);
+            }
+        }
+        eliminadas
+    }
+
+    /// Cuenta cuantas de las claves existen.
+    ///
+    /// Una clave expirada cuenta como inexistente (RF-02.10). Como en Redis, una
+    /// clave repetida cuenta una vez por aparicion.
+    pub fn exists_many(&self, keys: &[Bytes]) -> usize {
+        let now = self.clock.now();
+        let mut existentes = 0;
+        for (shard, indices) in self.group_by_shard(keys) {
+            let mut guard = lock_shard(&self.shards[shard]);
+            for indice in indices {
+                let key = &keys[indice];
+                purge_expired(&mut guard, key, now);
+                if guard.data.contains_key(key) {
+                    existentes += 1;
+                }
+            }
+        }
+        existentes
+    }
+
+    /// Incrementa un contador en 1 y devuelve el nuevo valor.
+    ///
+    /// Si la clave no existe se crea con valor `1` y **sin** TTL (RF-02.15). Un
+    /// valor que no es un entero valido o que desborda `i64` deja la clave
+    /// intacta (RF-02.17, RF-02.18).
+    pub fn incr(&self, key: &[u8]) -> Result<i64, EmberError> {
+        self.bump_counter(key, CounterOp::Increment)
+    }
+
+    /// Decrementa un contador en 1 y devuelve el nuevo valor.
+    ///
+    /// Si la clave no existe se crea con valor `-1` y **sin** TTL (RF-02.16).
+    pub fn decr(&self, key: &[u8]) -> Result<i64, EmberError> {
+        self.bump_counter(key, CounterOp::Decrement)
     }
 
     /// Plazo restante de una clave, con su estado de expiracion.
@@ -313,6 +394,65 @@ impl EmberStore {
     fn shard_for(&self, key: &[u8]) -> &Mutex<Shard> {
         &self.shards[self.shard_index(key)]
     }
+
+    /// Aplica una operacion de contador bajo una unica seccion critica.
+    ///
+    /// Leer, parsear y escribir ocurren con el mismo lock del shard: leer bajo un
+    /// lock y escribir bajo otro abriria la ventana del Lost Update (RF-05.1).
+    ///
+    /// La clave existente conserva su `expires_at` y su lugar en el indice de
+    /// TTL (RF-02.19, RF-04.7); una clave nueva nace **sin** TTL (RF-02.20). Un
+    /// error de parseo o de rango deja la clave intacta (RF-02.17, RF-02.18).
+    fn bump_counter(&self, key: &[u8], op: CounterOp) -> Result<i64, EmberError> {
+        let now = self.clock.now();
+        let mut shard = lock_shard(self.shard_for(key));
+        purge_expired(&mut shard, key, now);
+
+        // La clave inexistente arranca en cero; la existente aporta su valor.
+        let (actual, existed) = match shard.data.get(key) {
+            None => (0, false),
+            Some(entry) => (parse_counter(&entry.value)?, true),
+        };
+
+        let nuevo = match op {
+            CounterOp::Increment => actual.checked_add(1),
+            CounterOp::Decrement => actual.checked_sub(1),
+        }
+        .ok_or(EmberError::Overflow)?;
+
+        if existed {
+            if let Some(entry) = shard.data.get_mut(key) {
+                entry.value = encode_counter(nuevo);
+            }
+        } else {
+            shard.data.insert(
+                Bytes::copy_from_slice(key),
+                Entry {
+                    value: encode_counter(nuevo),
+                    expires_at: None,
+                },
+            );
+            // Una clave nueva nunca entra al indice de TTL (RF-02.20).
+            shard.ttl_keys.remove(key);
+        }
+        Ok(nuevo)
+    }
+
+    /// Agrupa los indices de las claves por shard.
+    ///
+    /// Cada shard aparece una sola vez, con los indices de las claves que le
+    /// corresponden (RF-03.5).
+    fn group_by_shard(&self, keys: &[Bytes]) -> Vec<(usize, Vec<usize>)> {
+        let mut grupos: Vec<Vec<usize>> = vec![Vec::new(); self.shards.len()];
+        for (indice, key) in keys.iter().enumerate() {
+            grupos[self.shard_index(key)].push(indice);
+        }
+        grupos
+            .into_iter()
+            .enumerate()
+            .filter(|(_, indices)| !indices.is_empty())
+            .collect()
+    }
 }
 
 /// Hash FNV-1a de 64 bits, implementado en el crate (D-4).
@@ -361,6 +501,23 @@ fn round_to_seconds(remaining: Duration) -> Duration {
 fn truncate_to_millis(remaining: Duration) -> Duration {
     let millis = remaining.as_millis();
     Duration::from_millis(u64::try_from(millis).unwrap_or(u64::MAX))
+}
+
+/// Parsea el valor de un contador.
+///
+/// El parseo va sobre los bytes con `std::str::from_utf8` + `parse::<i64>()`:
+/// un payload no numerico o fuera del rango de `i64` produce el error de Redis
+/// (RF-05.2, RF-02.17).
+fn parse_counter(value: &[u8]) -> Result<i64, EmberError> {
+    std::str::from_utf8(value)
+        .ok()
+        .and_then(|texto| texto.parse::<i64>().ok())
+        .ok_or(EmberError::NotAnInteger)
+}
+
+/// Codifica un valor de contador en su representacion decimal.
+fn encode_counter(value: i64) -> Bytes {
+    Bytes::from(value.to_string().into_bytes())
 }
 
 #[cfg(test)]
@@ -963,5 +1120,336 @@ mod tests {
             let salida = tokio::time::timeout(Duration::from_secs(2), handle).await;
             assert!(salida.is_ok());
         }
+    }
+
+    // ------------------------------------------------ T3.5 contadores atomicos
+
+    #[test]
+    fn incr_crea_la_clave_con_uno_y_sin_ttl() {
+        let store = EmberStore::new(2);
+        let key = Bytes::from_static(b"contador");
+        assert_eq!(store.incr(&key).ok(), Some(1));
+        assert_eq!(store.get(&key).map(|v| v.to_vec()), Some(b"1".to_vec()));
+        // La clave nueva nace sin TTL: INCR nunca fija un TTL (RF-02.20).
+        assert_eq!(store.ttl(&key), Ttl::NoExpiry);
+    }
+
+    #[test]
+    fn decr_crea_la_clave_con_menos_uno_y_sin_ttl() {
+        let store = EmberStore::new(2);
+        let key = Bytes::from_static(b"contador");
+        assert_eq!(store.decr(&key).ok(), Some(-1));
+        assert_eq!(store.get(&key).map(|v| v.to_vec()), Some(b"-1".to_vec()));
+        assert_eq!(store.ttl(&key), Ttl::NoExpiry);
+    }
+
+    #[test]
+    fn incr_summa_el_valor_actual() {
+        let store = EmberStore::new(2);
+        let key = Bytes::from_static(b"contador");
+        store.set(key.clone(), Bytes::from_static(b"10"), None);
+        assert_eq!(store.incr(&key).ok(), Some(11));
+        assert_eq!(store.get(&key).map(|v| v.to_vec()), Some(b"11".to_vec()));
+    }
+
+    #[test]
+    fn incr_preserva_el_ttl_existente() {
+        let clock = Arc::new(ManualClock::new());
+        let store = EmberStore::with_clock(2, clock.clone());
+        let key = Bytes::from_static(b"contador");
+        store.set(
+            key.clone(),
+            Bytes::from_static(b"1"),
+            Some(Duration::from_secs(60)),
+        );
+        assert_eq!(store.incr(&key).ok(), Some(2));
+        // El TTL sigue vigente: INCR no lo toca (RF-02.19).
+        assert_eq!(store.ttl(&key), Ttl::ExpiresIn(Duration::from_secs(60)));
+        clock.advance(Duration::from_secs(61));
+        assert!(!store.exists(&key));
+    }
+
+    #[test]
+    fn decr_preserva_el_ttl_existente() {
+        let clock = Arc::new(ManualClock::new());
+        let store = EmberStore::with_clock(2, clock.clone());
+        let key = Bytes::from_static(b"contador");
+        store.set(
+            key.clone(),
+            Bytes::from_static(b"5"),
+            Some(Duration::from_secs(60)),
+        );
+        assert_eq!(store.decr(&key).ok(), Some(4));
+        assert_eq!(store.ttl(&key), Ttl::ExpiresIn(Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn incr_no_fija_ttl_sobre_una_clave_sin_ttl() {
+        let store = EmberStore::new(2);
+        let key = Bytes::from_static(b"contador");
+        store.set(key.clone(), Bytes::from_static(b"1"), None);
+        assert_eq!(store.incr(&key).ok(), Some(2));
+        assert_eq!(store.ttl(&key), Ttl::NoExpiry);
+    }
+
+    #[test]
+    fn incr_mantiene_la_clave_en_el_indice_de_ttl() {
+        let store = EmberStore::new(2);
+        let key = Bytes::from_static(b"contador");
+        store.set(
+            key.clone(),
+            Bytes::from_static(b"1"),
+            Some(Duration::from_secs(60)),
+        );
+        assert_eq!(store.incr(&key).ok(), Some(2));
+        let shard = store.shard_index(&key);
+        let guard = lock_shard(&store.shards[shard]);
+        assert!(guard.ttl_keys.contains(&key));
+        assert!(guard.data[&key].expires_at.is_some());
+    }
+
+    #[test]
+    fn incr_sobre_una_clave_nueva_no_la_mete_en_el_indice_de_ttl() {
+        let store = EmberStore::new(2);
+        let key = Bytes::from_static(b"contador");
+        assert_eq!(store.incr(&key).ok(), Some(1));
+        let shard = store.shard_index(&key);
+        let guard = lock_shard(&store.shards[shard]);
+        assert!(!guard.ttl_keys.contains(&key));
+        assert!(guard.data[&key].expires_at.is_none());
+    }
+
+    // ------------------------------------------ T3.6 errores de los contadores
+
+    #[test]
+    fn incr_sobre_un_valor_no_entero_falla_y_deja_la_clave_intacta() {
+        let store = EmberStore::new(2);
+        let key = Bytes::from_static(b"contador");
+        store.set(key.clone(), Bytes::from_static(b"abc"), None);
+        assert!(matches!(store.incr(&key), Err(EmberError::NotAnInteger)));
+        // La clave queda intacta (RF-02.17).
+        assert_eq!(store.get(&key).map(|v| v.to_vec()), Some(b"abc".to_vec()));
+    }
+
+    #[test]
+    fn incr_sobre_un_valor_no_utf8_falla_y_deja_la_clave_intacta() {
+        let store = EmberStore::new(2);
+        let key = Bytes::from_static(b"contador");
+        store.set(key.clone(), Bytes::from_static(&[0xff, 0xfe]), None);
+        assert!(matches!(store.incr(&key), Err(EmberError::NotAnInteger)));
+        assert_eq!(store.get(&key).map(|v| v.to_vec()), Some(vec![0xff, 0xfe]));
+    }
+
+    #[test]
+    fn incr_sobre_un_valor_fuera_de_rango_de_i64_no_es_entero() {
+        let store = EmberStore::new(2);
+        let key = Bytes::from_static(b"contador");
+        store.set(
+            key.clone(),
+            Bytes::from_static(b"99999999999999999999999"),
+            None,
+        );
+        assert!(matches!(store.incr(&key), Err(EmberError::NotAnInteger)));
+        assert_eq!(
+            store.get(&key).map(|v| v.to_vec()),
+            Some(b"99999999999999999999999".to_vec())
+        );
+    }
+
+    #[test]
+    fn incr_con_overflow_falla_y_deja_la_clave_intacta() {
+        let store = EmberStore::new(2);
+        let key = Bytes::from_static(b"contador");
+        store.set(
+            key.clone(),
+            Bytes::from_static(b"9223372036854775807"),
+            None,
+        );
+        assert!(matches!(store.incr(&key), Err(EmberError::Overflow)));
+        // La clave queda intacta (RF-02.18).
+        assert_eq!(
+            store.get(&key).map(|v| v.to_vec()),
+            Some(b"9223372036854775807".to_vec())
+        );
+    }
+
+    #[test]
+    fn decr_con_underflow_falla_y_deja_la_clave_intacta() {
+        let store = EmberStore::new(2);
+        let key = Bytes::from_static(b"contador");
+        store.set(
+            key.clone(),
+            Bytes::from_static(b"-9223372036854775808"),
+            None,
+        );
+        assert!(matches!(store.decr(&key), Err(EmberError::Overflow)));
+        assert_eq!(
+            store.get(&key).map(|v| v.to_vec()),
+            Some(b"-9223372036854775808".to_vec())
+        );
+    }
+
+    // ------------------------------------------ T3.8 concurrencia de contadores
+
+    #[test]
+    fn los_incr_concurrentes_no_pierden_incrementos() {
+        const HILOS: usize = 8;
+        const POR_HILO: usize = 100;
+
+        let store = Arc::new(EmberStore::new(4));
+        let key = Bytes::from_static(b"contador");
+
+        std::thread::scope(|scope| {
+            for _ in 0..HILOS {
+                let store = Arc::clone(&store);
+                let key = key.clone();
+                let _ = scope.spawn(move || {
+                    for _ in 0..POR_HILO {
+                        assert!(store.incr(&key).is_ok());
+                    }
+                });
+            }
+        });
+
+        // Ningun incremento se perdio: el total es la suma exacta (RF-05.5).
+        let esperado = (HILOS * POR_HILO).to_string();
+        assert_eq!(
+            store.get(&key).map(|v| v.to_vec()),
+            Some(esperado.into_bytes())
+        );
+    }
+
+    // ----------------------------------------- T3.9 operaciones multi-clave
+
+    #[test]
+    fn del_many_elimina_varias_claves_y_devuelve_la_cantidad() {
+        let store = EmberStore::new(4);
+        let a = Bytes::from_static(b"a");
+        let b = Bytes::from_static(b"b");
+        let c = Bytes::from_static(b"c");
+        store.set(a.clone(), Bytes::from_static(b"1"), None);
+        store.set(b.clone(), Bytes::from_static(b"2"), None);
+        store.set(c.clone(), Bytes::from_static(b"3"), None);
+        assert_eq!(store.del_many(&[a.clone(), b.clone()]), 2);
+        assert!(!store.exists(&a));
+        assert!(!store.exists(&b));
+        assert!(store.exists(&c));
+    }
+
+    #[test]
+    fn del_many_cuenta_cero_para_claves_ausentes() {
+        let store = EmberStore::new(4);
+        let a = Bytes::from_static(b"a");
+        store.set(a.clone(), Bytes::from_static(b"1"), None);
+        assert_eq!(
+            store.del_many(&[a.clone(), Bytes::from_static(b"no-existe")]),
+            1
+        );
+    }
+
+    #[test]
+    fn del_many_no_cuenta_claves_expiradas() {
+        let clock = Arc::new(ManualClock::new());
+        let store = EmberStore::with_clock(2, clock.clone());
+        let key = Bytes::from_static(b"k");
+        store.set(
+            key.clone(),
+            Bytes::from_static(b"v"),
+            Some(Duration::from_secs(10)),
+        );
+        clock.advance(Duration::from_secs(11));
+        assert_eq!(store.del_many(&[key]), 0);
+    }
+
+    #[test]
+    fn del_many_elimina_del_mapa_y_del_indice() {
+        let store = EmberStore::new(2);
+        let key = Bytes::from_static(b"k");
+        store.set(
+            key.clone(),
+            Bytes::from_static(b"v"),
+            Some(Duration::from_secs(60)),
+        );
+        assert_eq!(store.del_many(std::slice::from_ref(&key)), 1);
+        let shard = store.shard_index(&key);
+        let guard = lock_shard(&store.shards[shard]);
+        assert!(!guard.data.contains_key(&key));
+        assert!(!guard.ttl_keys.contains(&key));
+    }
+
+    #[test]
+    fn del_many_elimina_una_sola_vez_una_clave_repetida() {
+        let store = EmberStore::new(2);
+        let key = Bytes::from_static(b"k");
+        store.set(key.clone(), Bytes::from_static(b"v"), None);
+        // Como en Redis, DEL cuenta la eliminacion, no las apariciones.
+        assert_eq!(store.del_many(&[key.clone(), key.clone()]), 1);
+    }
+
+    #[test]
+    fn exists_many_cuenta_las_claves_existentes() {
+        let store = EmberStore::new(4);
+        let a = Bytes::from_static(b"a");
+        let b = Bytes::from_static(b"b");
+        store.set(a.clone(), Bytes::from_static(b"1"), None);
+        assert_eq!(store.exists_many(&[a.clone(), b.clone()]), 1);
+        assert_eq!(store.exists_many(std::slice::from_ref(&a)), 1);
+    }
+
+    #[test]
+    fn exists_many_no_cuenta_claves_expiradas() {
+        let clock = Arc::new(ManualClock::new());
+        let store = EmberStore::with_clock(2, clock.clone());
+        let key = Bytes::from_static(b"k");
+        store.set(
+            key.clone(),
+            Bytes::from_static(b"v"),
+            Some(Duration::from_secs(10)),
+        );
+        clock.advance(Duration::from_secs(11));
+        assert_eq!(store.exists_many(&[key]), 0);
+    }
+
+    #[test]
+    fn exists_many_cuenta_una_vez_por_aparicion_de_una_clave_repetida() {
+        let store = EmberStore::new(2);
+        let key = Bytes::from_static(b"k");
+        store.set(key.clone(), Bytes::from_static(b"v"), None);
+        // Como en Redis, EXISTS cuenta apariciones, no claves distintas.
+        assert_eq!(store.exists_many(&[key.clone(), key.clone()]), 2);
+    }
+
+    #[test]
+    fn las_operaciones_multi_clave_agrupan_por_shard() {
+        let store = EmberStore::new(4);
+        let claves: Vec<Bytes> = (0u8..20)
+            .map(|indice| Bytes::from(format!("clave-{indice}")))
+            .collect();
+        for clave in &claves {
+            store.set(clave.clone(), Bytes::from_static(b"v"), None);
+        }
+        let shards: std::collections::HashSet<usize> = claves
+            .iter()
+            .map(|clave| store.shard_index(clave))
+            .collect();
+        assert!(shards.len() > 1, "las claves deben caer en varios shards");
+        assert_eq!(store.exists_many(&claves), 20);
+        assert_eq!(store.del_many(&claves), 20);
+        assert_eq!(store.exists_many(&claves), 0);
+    }
+
+    #[test]
+    fn del_de_una_clave_expirada_devuelve_false() {
+        let clock = Arc::new(ManualClock::new());
+        let store = EmberStore::with_clock(2, clock.clone());
+        let key = Bytes::from_static(b"k");
+        store.set(
+            key.clone(),
+            Bytes::from_static(b"v"),
+            Some(Duration::from_secs(10)),
+        );
+        clock.advance(Duration::from_secs(11));
+        // Una clave expirada ya no existe: no se cuenta como eliminada.
+        assert!(!store.del(&key));
     }
 }
