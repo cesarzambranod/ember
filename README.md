@@ -137,6 +137,10 @@ barrido de invariantes (\`tests/invariants.rs\`) que comprueba de forma estructu
 \`unwrap\` en runtime, ni lock global, ni \`await\` dentro de una sección crítica, ni dependencias
 de más.
 
+## Changelog
+
+Los cambios de cada versión están en [CHANGELOG.md](CHANGELOG.md).
+
 ## Licencia
 
 MIT. Ver \`LICENSE\`.
