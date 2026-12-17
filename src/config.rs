@@ -1,0 +1,275 @@
+//! Configuración de Ember: CLI > variables de entorno > defaults.
+//!
+//! La resolución tiene tres fuentes, en este orden (RF-06.1):
+//!
+//! 1. La línea de comandos.
+//! 2. Las variables de entorno (`EMBER_PORT`, `EMBER_SHARDS`,
+//!    `EMBER_SWEEP_INTERVAL_MS`), que son el respaldo.
+//! 3. Los defaults.
+//!
+//! La fuente del entorno es **inyectable** (`EnvSource`) para que los tests no
+//! dependan del estado global del proceso.
+
+/// Puerto por defecto.
+pub const DEFAULT_PORT: u16 = 6379;
+
+/// Cantidad de shards por defecto.
+pub const DEFAULT_SHARDS: usize = 16;
+
+/// Intervalo del barrido de expiración por defecto, en milisegundos.
+pub const DEFAULT_SWEEP_INTERVAL_MS: u64 = 100;
+
+/// Variable de entorno del puerto.
+pub const ENV_PORT: &str = "EMBER_PORT";
+
+/// Variable de entorno de la cantidad de shards.
+pub const ENV_SHARDS: &str = "EMBER_SHARDS";
+
+/// Variable de entorno del intervalo del barrido.
+pub const ENV_SWEEP_INTERVAL_MS: &str = "EMBER_SWEEP_INTERVAL_MS";
+
+/// Texto de uso del programa.
+pub const USAGE: &str = "\
+ember — motor de caché y base de datos clave-valor en memoria
+
+Uso: ember [OPCIONES]
+
+Opciones:
+  -p, --port <puerto>          Puerto de escucha en 127.0.0.1 (default: 6379)
+  -s, --shards <cantidad>     Cantidad de shards del store (default: 16)
+      --sweep-interval-ms <ms> Intervalo del barrido de expiración (default: 100)
+  -h, --help                  Imprime esta ayuda y termina
+
+Variables de entorno (respaldo de la CLI):
+  EMBER_PORT, EMBER_SHARDS, EMBER_SWEEP_INTERVAL_MS";
+
+/// La configuración efectiva del proceso.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Config {
+    /// Puerto de escucha en `127.0.0.1`.
+    ///
+    /// El puerto 0 pide un puerto efímero al sistema: solo lo usan los tests
+    /// (RNF-03.2). La configuración que viene de la CLI o del entorno se valida
+    /// contra `1..=65535` (RF-06.5).
+    pub port: u16,
+    /// Cantidad de shards del store.
+    pub shards: usize,
+    /// Intervalo del barrido de expiración, en milisegundos.
+    pub sweep_interval_ms: u64,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            port: DEFAULT_PORT,
+            shards: DEFAULT_SHARDS,
+            sweep_interval_ms: DEFAULT_SWEEP_INTERVAL_MS,
+        }
+    }
+}
+
+/// Los valores que aparecieron en la línea de comandos.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CliArgs {
+    /// Puerto pedido por la CLI, si se dio.
+    pub port: Option<u16>,
+    /// Shards pedidos por la CLI, si se dieron.
+    pub shards: Option<usize>,
+    /// Intervalo pedido por la CLI, si se dio.
+    pub sweep_interval_ms: Option<u64>,
+    /// Se pidió la ayuda.
+    pub help: bool,
+}
+
+impl CliArgs {
+    /// Asigna un valor a un flag, en la forma `--flag=valor`.
+    fn set(&mut self, flag: &str, valor: &str) -> Result<(), ConfigError> {
+        match flag {
+            "-p" | "--port" => self.port = Some(parse_port(valor, flag)?),
+            "-s" | "--shards" => self.shards = Some(parse_shards(valor, flag)?),
+            "--sweep-interval-ms" => self.sweep_interval_ms = Some(parse_interval(valor, flag)?),
+            "-h" | "--help" => self.help = true,
+            otro => return Err(ConfigError::UnknownFlag(otro.to_string())),
+        }
+        Ok(())
+    }
+}
+
+/// Error de configuración: el proceso no arranca.
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    /// Flag que no existe.
+    #[error("flag desconocido: {0}")]
+    UnknownFlag(String),
+    /// Flag sin valor.
+    #[error("falta el valor de {0}")]
+    MissingValue(String),
+    /// Valor no numérico.
+    #[error("valor no numérico para {flag}: {value}")]
+    NotANumber {
+        /// Flag o variable de entorno donde se leyó el valor.
+        flag: String,
+        /// Valor rechazado.
+        value: String,
+    },
+    /// Valor fuera del rango admitido.
+    #[error("valor fuera de rango para {flag}: {value}")]
+    OutOfRange {
+        /// Flag o variable de entorno donde se leyó el valor.
+        flag: String,
+        /// Valor rechazado.
+        value: String,
+    },
+}
+
+/// Fuente de variables de entorno.
+///
+/// Se inyecta para que los tests no dependan del entorno del proceso: un test
+/// puede pasar un mapa en memoria y otro las variables reales.
+pub trait EnvSource {
+    /// El valor de la variable, si está definida.
+    fn get(&self, key: &str) -> Option<String>;
+}
+
+/// Las variables de entorno del proceso.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ProcessEnv;
+
+impl EnvSource for ProcessEnv {
+    fn get(&self, key: &str) -> Option<String> {
+        std::env::var(key).ok()
+    }
+}
+
+/// Parsea los argumentos de la línea de comandos.
+///
+/// Se aceptan `--flag valor`, `--flag=valor` y los flags cortos `-p` y `-s`
+/// (RF-06.3). Un flag desconocido o sin valor es un error de uso (RF-06.3).
+pub fn parse_args<I, S>(args: I) -> Result<CliArgs, ConfigError>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut cli = CliArgs::default();
+    let mut args = args.into_iter().map(|arg| arg.as_ref().to_string());
+
+    while let Some(arg) = args.next() {
+        // Forma --flag=valor (y -p=valor).
+        if let Some((flag, valor)) = arg.split_once('=') {
+            cli.set(flag, valor)?;
+            continue;
+        }
+        match arg.as_str() {
+            "-h" | "--help" => cli.help = true,
+            "-p" | "--port" => {
+                let valor = args
+                    .next()
+                    .ok_or_else(|| ConfigError::MissingValue("--port".to_string()))?;
+                cli.port = Some(parse_port(&valor, "--port")?);
+            }
+            "-s" | "--shards" => {
+                let valor = args
+                    .next()
+                    .ok_or_else(|| ConfigError::MissingValue("--shards".to_string()))?;
+                cli.shards = Some(parse_shards(&valor, "--shards")?);
+            }
+            "--sweep-interval-ms" => {
+                let valor = args
+                    .next()
+                    .ok_or_else(|| ConfigError::MissingValue("--sweep-interval-ms".to_string()))?;
+                cli.sweep_interval_ms = Some(parse_interval(&valor, "--sweep-interval-ms")?);
+            }
+            otro => return Err(ConfigError::UnknownFlag(otro.to_string())),
+        }
+    }
+
+    Ok(cli)
+}
+
+/// Resuelve la configuración final: CLI > entorno > defaults.
+///
+/// La precedencia es CLI > env > default (RF-06.1): el entorno es el respaldo,
+/// no el default. Los valores del entorno se validan igual que los de la CLI
+/// (RF-06.5), y la validación ocurre **antes** de abrir el listener.
+pub fn resolve_config(cli: &CliArgs, env: &dyn EnvSource) -> Result<Config, ConfigError> {
+    let port = match cli.port {
+        Some(puerto) => puerto,
+        None => match env.get(ENV_PORT) {
+            Some(valor) => parse_port(&valor, ENV_PORT)?,
+            None => DEFAULT_PORT,
+        },
+    };
+    let shards = match cli.shards {
+        Some(cantidad) => cantidad,
+        None => match env.get(ENV_SHARDS) {
+            Some(valor) => parse_shards(&valor, ENV_SHARDS)?,
+            None => DEFAULT_SHARDS,
+        },
+    };
+    let sweep_interval_ms = match cli.sweep_interval_ms {
+        Some(intervalo) => intervalo,
+        None => match env.get(ENV_SWEEP_INTERVAL_MS) {
+            Some(valor) => parse_interval(&valor, ENV_SWEEP_INTERVAL_MS)?,
+            None => DEFAULT_SWEEP_INTERVAL_MS,
+        },
+    };
+    Ok(Config {
+        port,
+        shards,
+        sweep_interval_ms,
+    })
+}
+
+/// Parsea un puerto: un entero en `1..=65535` (RF-06.5).
+fn parse_port(valor: &str, origen: &str) -> Result<u16, ConfigError> {
+    let numero = valor.parse::<i64>().map_err(|_| ConfigError::NotANumber {
+        flag: origen.to_string(),
+        value: valor.to_string(),
+    })?;
+    if !(1..=65535).contains(&numero) {
+        return Err(ConfigError::OutOfRange {
+            flag: origen.to_string(),
+            value: valor.to_string(),
+        });
+    }
+    u16::try_from(numero).map_err(|_| ConfigError::OutOfRange {
+        flag: origen.to_string(),
+        value: valor.to_string(),
+    })
+}
+
+/// Parsea la cantidad de shards: un entero `>= 1` (RF-06.5).
+fn parse_shards(valor: &str, origen: &str) -> Result<usize, ConfigError> {
+    let numero = valor.parse::<i64>().map_err(|_| ConfigError::NotANumber {
+        flag: origen.to_string(),
+        value: valor.to_string(),
+    })?;
+    if numero < 1 {
+        return Err(ConfigError::OutOfRange {
+            flag: origen.to_string(),
+            value: valor.to_string(),
+        });
+    }
+    usize::try_from(numero).map_err(|_| ConfigError::OutOfRange {
+        flag: origen.to_string(),
+        value: valor.to_string(),
+    })
+}
+
+/// Parsea el intervalo del barrido: un entero `>= 1` milisegundos (RF-06.5).
+fn parse_interval(valor: &str, origen: &str) -> Result<u64, ConfigError> {
+    let numero = valor.parse::<i64>().map_err(|_| ConfigError::NotANumber {
+        flag: origen.to_string(),
+        value: valor.to_string(),
+    })?;
+    if numero < 1 {
+        return Err(ConfigError::OutOfRange {
+            flag: origen.to_string(),
+            value: valor.to_string(),
+        });
+    }
+    u64::try_from(numero).map_err(|_| ConfigError::OutOfRange {
+        flag: origen.to_string(),
+        value: valor.to_string(),
+    })
+}
