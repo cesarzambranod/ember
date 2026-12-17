@@ -11,32 +11,39 @@ con \`tokio\`.
 
 **Estado:** v0.1 (MVP) — 10 comandos, 191 tests.
 
-## Requisitos
+## Instalación
 
-Rust estable (edition 2021). Sin dependencias nativas ni de sistema: solo \`bytes\`, \`thiserror\`,
-\`tokio\` y \`tokio-util\`.
+Ember hoy se distribuye **como código fuente**: no hay binario precompilado para descargar, ni
+imagen Docker, ni publicación en crates.io. Esta es la única vía de instalación disponible.
 
-## Compilar
+### Requisitos
 
-\`\`\`sh
+Rust estable (edition 2021, MSRV 1.85). Sin dependencias nativas ni de sistema: solo `bytes`,
+`thiserror`, `tokio` y `tokio-util`.
+
+### Compilar
+
+```sh
+git clone https://github.com/cesarzambranod/ember.git
+cd ember
 cargo build --release
-\`\`\`
+```
 
-El binario queda en \`target/release/ember\`.
+El binario queda en `target/release/ember`.
 
-## Arrancar
+### Arrancar
 
-\`\`\`sh
+```sh
 ./target/release/ember --port 6379 --shards 16
-\`\`\`
+```
 
-Ember escucha **solo en loopback** (\`127.0.0.1\`): no es un servicio expuesto a la red.
+Ember escucha **solo en loopback** (`127.0.0.1`): no es un servicio expuesto a la red.
 
 En desarrollo:
 
-\`\`\`sh
+```sh
 cargo run -- --port 6379
-\`\`\`
+```
 
 ## Configuración
 
