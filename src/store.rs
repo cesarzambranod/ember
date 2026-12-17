@@ -521,13 +521,9 @@ fn encode_counter(value: i64) -> Bytes {
 }
 
 #[cfg(test)]
-#[path = "../tests/support/mod.rs"]
-mod support;
-
-#[cfg(test)]
 mod tests {
     use super::*;
-    use support::ManualClock;
+    use crate::support::ManualClock;
 
     /// Busca una clave que caiga en un shard distinto del indicado.
     fn key_in_other_shard(store: &EmberStore, shard: usize) -> Bytes {
