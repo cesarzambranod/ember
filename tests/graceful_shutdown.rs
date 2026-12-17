@@ -8,8 +8,9 @@ mod support;
 
 use std::process::Command;
 
-use ember::config::{self, CliArgs, ConfigError};
-use support::{spawn_test_listener, MapEnv, TIMEOUT};
+use ember::config::{self, parse_args, resolve_config, CliArgs, ConfigError, DEFAULT_BIND};
+use std::net::IpAddr;
+use support::{spawn_test_listener, spawn_test_listener_en, MapEnv, TIMEOUT};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -272,4 +273,69 @@ async fn el_listener_escucha_en_loopback() {
         .expect("el servidor no terminó")
         .unwrap();
     assert!(salida.is_ok());
+}
+
+/// El bind por defecto es loopback: el servicio no queda expuesto a la red.
+#[test]
+fn el_bind_por_defecto_es_loopback() {
+    let cli = parse_args(Vec::<String>::new()).unwrap();
+    let config = resolve_config(&cli, &MapEnv::new()).unwrap();
+    assert_eq!(config.bind, DEFAULT_BIND);
+    assert_eq!(config.bind.to_string(), "127.0.0.1");
+}
+
+/// El bind se puede pedir por CLI o por entorno, con la precedencia de siempre.
+#[test]
+fn el_bind_se_pide_por_cli_y_por_entorno() {
+    let cli = parse_args(["--bind", "0.0.0.0"]).unwrap();
+    assert_eq!(cli.bind, Some("0.0.0.0".parse::<IpAddr>().unwrap()));
+    let config = resolve_config(&cli, &MapEnv::new()).unwrap();
+    assert_eq!(config.bind.to_string(), "0.0.0.0");
+
+    // La forma --flag=valor tambien vale.
+    let cli = parse_args(["--bind=::1"]).unwrap();
+    let config = resolve_config(&cli, &MapEnv::new()).unwrap();
+    assert_eq!(config.bind.to_string(), "::1");
+
+    // La CLI le gana al entorno.
+    let entorno = MapEnv::new().with("EMBER_BIND", "10.0.0.1");
+    let cli = parse_args(["--bind", "0.0.0.0"]).unwrap();
+    let config = resolve_config(&cli, &entorno).unwrap();
+    assert_eq!(config.bind.to_string(), "0.0.0.0");
+
+    // Y el entorno le gana al default.
+    let cli = parse_args(Vec::<String>::new()).unwrap();
+    let config = resolve_config(&cli, &entorno).unwrap();
+    assert_eq!(config.bind.to_string(), "10.0.0.1");
+}
+
+/// Una direccion que no es IP es un error de uso.
+#[test]
+fn un_bind_invalido_es_error_de_uso() {
+    let err = parse_args(["--bind", "no-es-una-ip"]).unwrap_err();
+    assert!(matches!(err, ConfigError::NotAnAddress { .. }));
+
+    let err = parse_args(["--bind"]).unwrap_err();
+    assert!(matches!(err, ConfigError::MissingValue(_)));
+
+    // Tambien desde el entorno: no se resuelve ningun nombre.
+    let entorno = MapEnv::new().with("EMBER_BIND", "localhost");
+    let cli = parse_args(Vec::<String>::new()).unwrap();
+    let err = resolve_config(&cli, &entorno).unwrap_err();
+    assert!(matches!(err, ConfigError::NotAnAddress { .. }));
+}
+
+/// El servidor escucha en la direccion configurada.
+#[tokio::test]
+async fn el_servidor_escucha_en_la_direccion_configurada() {
+    let (direccion, token, tarea) =
+        spawn_test_listener_en("0.0.0.0".parse::<IpAddr>().unwrap(), 4).await;
+    assert_eq!(direccion.ip().to_string(), "0.0.0.0");
+    token.cancel();
+    let _ = tarea.await;
+
+    let (direccion, token, tarea) = spawn_test_listener(4).await;
+    assert_eq!(direccion.ip().to_string(), "127.0.0.1");
+    token.cancel();
+    let _ = tarea.await;
 }

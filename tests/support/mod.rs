@@ -1,27 +1,27 @@
 //! Utilería compartida por los tests.
 //!
-//! - \`ManualClock\`: reloj controlable para que los tests de TTL sean
-//!   deterministas y no dependan de \`sleep\` (RNF-03.1, D-3).
-//! - \`MapEnv\`: fuente de variables de entorno en memoria, para probar la
+//! - `ManualClock`: reloj controlable para que los tests de TTL sean
+//!   deterministas y no dependan de `sleep` (RNF-03.1, D-3).
+//! - `MapEnv`: fuente de variables de entorno en memoria, para probar la
 //!   precedencia CLI > env > defaults sin tocar el entorno del proceso.
-//! - \`TestServer\`: servidor de pruebas sobre \`tokio::io::duplex\`, con el
-//!   cliente de un lado y \`handle_client\` del otro.
-//! - \`spawn_test_listener\`: servidor real en un puerto efímero, con un
-//!   \`CancellationToken\` explícito para probar el apagado (RNF-03.3).
+//! - `TestServer`: servidor de pruebas sobre `tokio::io::duplex`, con el
+//!   cliente de un lado y `handle_client` del otro.
+//! - `spawn_test_listener`: servidor real en un puerto efímero, con un
+//!   `CancellationToken` explícito para probar el apagado (RNF-03.3).
 //!
-//! El módulo se incluye en los tests de integración con \`mod support;\` y en los
-//! tests unitarios del crate con \`#[path = "../tests/support/mod.rs"]\`, de modo que
+//! El módulo se incluye en los tests de integración con `mod support;` y en los
+//! tests unitarios del crate con `#[path = "../tests/support/mod.rs"]`, de modo que
 //! hay una sola implementación de la utilería de pruebas.
 
 #![allow(dead_code)]
 
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use bytes::BytesMut;
-use ember::config::{Config, EnvSource};
+use ember::config::{Config, EnvSource, DEFAULT_BIND};
 use ember::server::{self, ServerError};
 use ember::store::{Clock, EmberStore};
 use ember::{handle_client, EmberError};
@@ -62,7 +62,7 @@ impl EnvSource for MapEnv {
 
 /// Construye un frame RESP de comando a partir de sus argumentos.
 ///
-/// \``*<n>\r\n`<len>\r\n<arg>\r\n...\` es exactamente lo que escribe un cliente.
+/// ``*<n>\r\n`<len>\r\n<arg>\r\n...` es exactamente lo que escribe un cliente.
 pub fn comando_frame(argumentos: &[&str]) -> Vec<u8> {
     let mut frame = Vec::new();
     frame.extend_from_slice(format!("*{}\r\n", argumentos.len()).as_bytes());
@@ -72,9 +72,9 @@ pub fn comando_frame(argumentos: &[&str]) -> Vec<u8> {
     frame
 }
 
-/// Un servidor de pruebas sobre \`tokio::io::duplex\`.
+/// Un servidor de pruebas sobre `tokio::io::duplex`.
 ///
-/// De un lado está el cliente que habla RESP; del otro, \`handle_client\`
+/// De un lado está el cliente que habla RESP; del otro, `handle_client`
 /// atendiendo el store. No se abren puertos reales (RNF-03.2).
 #[derive(Debug)]
 pub struct TestServer {
@@ -111,7 +111,7 @@ impl TestServer {
         self.stream.flush().await.unwrap();
     }
 
-    /// Lee hasta acumular \`esperado.len()\` bytes y los devuelve.
+    /// Lee hasta acumular `esperado.len()` bytes y los devuelve.
     pub async fn leer(&mut self, esperado: &[u8]) -> Vec<u8> {
         while self.buf.len() < esperado.len() {
             let leidos = tokio::time::timeout(TIMEOUT, self.stream.read_buf(&mut self.buf))
@@ -225,7 +225,23 @@ pub async fn spawn_test_listener(
     CancellationToken,
     JoinHandle<Result<(), ServerError>>,
 ) {
+    spawn_test_listener_en(DEFAULT_BIND, shards).await
+}
+
+/// Levanta un servidor real de Ember en un puerto efímero, escuchando en la
+/// direccion indicada.
+///
+/// Permite comprobar que la direccion de escucha es la configurada (RF-06.7).
+pub async fn spawn_test_listener_en(
+    bind: IpAddr,
+    shards: usize,
+) -> (
+    SocketAddr,
+    CancellationToken,
+    JoinHandle<Result<(), ServerError>>,
+) {
     let configuracion = Config {
+        bind,
         port: 0,
         shards,
         sweep_interval_ms: 100,
@@ -241,8 +257,8 @@ pub async fn spawn_test_listener(
 
 /// Reloj monotónico controlado manualmente por los tests.
 ///
-/// Arranca en \`Instant::now()\` y avanza solo cuando el test lo pide con
-/// \`advance\`.
+/// Arranca en `Instant::now()` y avanza solo cuando el test lo pide con
+/// `advance`.
 #[derive(Debug)]
 pub struct ManualClock {
     base: Instant,
@@ -258,7 +274,7 @@ impl ManualClock {
         }
     }
 
-    /// Adelanta el reloj en \`delta\`.
+    /// Adelanta el reloj en `delta`.
     pub fn advance(&self, delta: Duration) {
         let mut offset = self.offset.lock().unwrap_or_else(PoisonError::into_inner);
         *offset += delta;
