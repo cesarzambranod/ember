@@ -1,2 +1,142 @@
-# ember
-Redis-inspired, shard-partitioned in-memory engine in Rust (tokio) with RESP framing, TTL expiration, atomic counters, CLI/env configuration, and TCP integration tests.
+# Ember
+
+Motor de caché y base de datos clave-valor **en memoria**, en el estilo de Redis, escrito en Rust
+con \`tokio\`.
+
+- **Protocolo**: RESP sobre TCP en \`127.0.0.1\`.
+- **Keyspace**: particionado en N shards independientes, cada uno con su propio lock.
+- **TTL**: expiración perezosa en el acceso + barrido activo acotado en segundo plano.
+- **Contadores**: \`INCR\`/\`DECR\` atómicos, sin Lost Update.
+- **Ciclo de vida**: apagado ordenado con \`Ctrl+C\` o \`SIGTERM\`.
+
+**Estado:** v0.1 (MVP) — 10 comandos, 191 tests.
+
+## Requisitos
+
+Rust estable (edition 2021). Sin dependencias nativas ni de sistema: solo \`bytes\`, \`thiserror\`,
+\`tokio\` y \`tokio-util\`.
+
+## Compilar
+
+\`\`\`sh
+cargo build --release
+\`\`\`
+
+El binario queda en \`target/release/ember\`.
+
+## Arrancar
+
+\`\`\`sh
+./target/release/ember --port 6379 --shards 16
+\`\`\`
+
+Ember escucha **solo en loopback** (\`127.0.0.1\`): no es un servicio expuesto a la red.
+
+En desarrollo:
+
+\`\`\`sh
+cargo run -- --port 6379
+\`\`\`
+
+## Configuración
+
+La precedencia es **CLI > variable de entorno > default**.
+
+| Flag | Variable | Default | Validación |
+|---|---|---|---|
+| \`-p\`, \`--port <puerto>\` | \`EMBER_PORT\` | \`6379\` | \`1..=65535\` |
+| \`-s\`, \`--shards <cantidad>\` | \`EMBER_SHARDS\` | \`16\` | \`>= 1\` |
+| \`--sweep-interval-ms <ms>\` | \`EMBER_SWEEP_INTERVAL_MS\` | \`100\` | \`>= 1\` |
+| \`-h\`, \`--help\` | — | — | imprime el uso y sale con \`0\` |
+
+Se aceptan \`--flag valor\` y \`--flag=valor\`. Un flag desconocido, un valor faltante o un valor
+fuera de rango se reportan por \`stderr\` y el proceso sale con código **2**, sin abrir el listener.
+
+## Comandos soportados
+
+| Comando | Respuesta | Notas |
+|---|---|---|
+| \`PING\` | \`+PONG\` | |
+| \`PING <mensaje>\` | bulk string | Eco binario seguro. |
+| \`GET <clave>\` | bulk string o \`$-1\` | Una clave expirada es inexistente. |
+| \`SET <clave> <valor>\` | \`+OK\` | **Quita** el TTL previo, como Redis. |
+| \`SET <clave> <valor> EX <segundos>\` | \`+OK\` | TTL en segundos. |
+| \`SET <clave> <valor> PX <milisegundos>\` | \`+OK\` | TTL en milisegundos. |
+| \`DEL <clave> [<clave> ...]\` | entero | Cantidad de claves efectivamente eliminadas. |
+| \`EXISTS <clave> [<clave> ...]\` | entero | Cantidad de claves existentes. |
+| \`TTL <clave>\` | entero | Segundos restantes, redondeados al entero más cercano; \`-1\` sin TTL, \`-2\` inexistente. |
+| \`PTTL <clave>\` | entero | Milisegundos restantes; mismos sentinelas. |
+| \`EXPIRE <clave> <segundos>\` | \`:1\` / \`:0\` | Con TTL ≤ 0 **borra** la clave y devuelve \`:1\`. |
+| \`INCR <clave>\` | entero | Crea la clave con \`1\` si no existe; preserva el TTL. |
+| \`DECR <clave>\` | entero | Crea la clave con \`-1\` si no existe; preserva el TTL. |
+
+\`EX\` y \`PX\` juntos son un error de sintaxis. \`INCR\`/\`DECR\` sobre un valor que no es un entero
+devuelven \`-ERR value is not an integer or out of range\`, y un desborde del rango de \`i64\`
+devuelve \`-ERR increment or decrement would overflow\`; en ambos casos la clave no se modifica.
+
+## Ejemplos
+
+\`\`\`sh
+redis-cli -p 6379 ping            # PONG
+redis-cli -p 6379 set k v ex 60   # OK
+redis-cli -p 6379 ttl k           # (integer) 60
+redis-cli -p 6379 incr contador   # (integer) 1
+redis-cli -p 6379 get k           # "v"
+redis-cli -p 6379 del k           # (integer) 1
+\`\`\`
+
+## Arquitectura
+
+\`\`\`
+main.rs       config (CLI > env > defaults) · bind · apagado ordenado
+  │
+  ├── server.rs    listener en 127.0.0.1 · una tarea por conexión · JoinSet
+  ├── lib.rs       handle_client: framing RESP y bucle de lectura/escritura
+  ├── commands.rs  enum Command · parse_command · execute_command
+  ├── store.rs     N shards · TTL · contadores atómicos · reloj inyectable
+  ├── protocol.rs  framing incremental y encoders de respuesta
+  └── error.rs     taxonomía de errores
+\`\`\`
+
+- **Shards**: el keyspace se reparte con FNV-1a; cada shard tiene su propio \`Mutex\` y su propio
+  índice de claves con TTL. No existe ningún lock global que cubra el keyspace.
+- **TTL**: la expiración es perezosa en el acceso y activa en segundo plano, con un sweeper por
+  shard y un presupuesto acotado de inspecciones por tick.
+- **Reloj inyectable**: el store recibe un \`Clock\`; en producción es el reloj del sistema y en los
+  tests uno manual, así los tiempos de expiración son deterministas y no dependen de \`sleep\`.
+- **Contadores**: leer, parsear y escribir ocurren bajo el mismo lock del shard, con
+  \`checked_add\`/\`checked_sub\`: dos incrementos concurrentes no se pierden.
+- **Protocolo**: el parser es incremental; un frame incompleto no descarta ni un byte del buffer.
+
+## Límites conocidos
+
+- **L-1**: \`DEL\`/\`EXISTS\` con varias claves son atómicos **dentro de cada shard**, no entre shards.
+- **L-4**: **no hay límite de memoria ni eviction**: un \`SET\` grande nunca se rechaza y el store
+  crece hasta quedarse sin memoria.
+- **L-5**: no hay persistencia: al reiniciar se pierde todo.
+- **L-7**: no hay \`AUTH\` ni TLS; el bind es loopback y sin cifrado.
+- **L-9**: un cliente lento acota su propia conexión (buffer de salida), pero el socket no tiene
+  timeout de lectura.
+
+La lista completa, con severidad y plan para cada punto, está en el paquete de spec local:
+\`specs/design.md\` § 11. Ese directorio **no se versiona**: es documentación de trabajo del MVP.
+
+## Desarrollo
+
+\`\`\`sh
+cargo fmt --check
+cargo clippy --all-targets --all-features -- -D warnings
+cargo test --all-targets
+cargo test --doc
+cargo doc --no-deps
+\`\`\`
+
+La suite cubre los tests unitarios del store y de los comandos, las tres suites de integración
+(\`tests/resp_protocol.rs\`, \`tests/tcp_integration.rs\`, \`tests/graceful_shutdown.rs\`) y un
+barrido de invariantes (\`tests/invariants.rs\`) que comprueba de forma estructural que no haya
+\`unwrap\` en runtime, ni lock global, ni \`await\` dentro de una sección crítica, ni dependencias
+de más.
+
+## Licencia
+
+MIT. Ver \`LICENSE\`.

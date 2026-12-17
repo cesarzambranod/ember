@@ -77,7 +77,7 @@ impl Entry {
 /// Estado de expiracion de una clave.
 ///
 /// El TTL tiene tres estados: la clave no existe, la clave existe sin TTL y la
-/// clave existe con un plazo restante. Un Option<Duration> no puede expresar los
+/// clave existe con un plazo restante. Un `Option<Duration>` no puede expresar los
 /// tres, asi que el store los hace explicitos.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ttl {
