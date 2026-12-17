@@ -1,0 +1,280 @@
+//! Integración sobre TCP real: la semántica de los 10 comandos.
+//!
+//! El servidor escucha en un puerto efímero de 127.0.0.1 (RNF-03.2) y el
+//! cliente habla RESP como lo haría $redis-cli$ (RNF-04.1).
+
+mod support;
+
+use std::net::SocketAddr;
+
+use bytes::BytesMut;
+use support::{fin_de_frame, spawn_test_listener, TIMEOUT};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+
+/// Cliente TCP mínimo: escribe frames RESP y lee respuestas completas.
+struct Cliente {
+    stream: TcpStream,
+    buf: BytesMut,
+}
+
+impl Cliente {
+    /// Conecta con el servidor.
+    async fn conectar(direccion: SocketAddr) -> Cliente {
+        let stream = TcpStream::connect(direccion).await.unwrap();
+        Cliente {
+            stream,
+            buf: BytesMut::new(),
+        }
+    }
+
+    /// Envía un comando y devuelve el frame de respuesta completo.
+    async fn ejecutar(&mut self, argumentos: &[&str]) -> Vec<u8> {
+        let frame = support::comando_frame(argumentos);
+        self.enviar(&frame).await
+    }
+
+    /// Envía bytes crudos y devuelve el frame de respuesta completo.
+    async fn enviar(&mut self, datos: &[u8]) -> Vec<u8> {
+        self.stream.write_all(datos).await.unwrap();
+        self.stream.flush().await.unwrap();
+        self.leer_frame().await
+    }
+
+    /// Lee un frame RESP completo del socket.
+    async fn leer_frame(&mut self) -> Vec<u8> {
+        loop {
+            if let Some(fin) = fin_de_frame(&self.buf[..]) {
+                return self.buf.split_to(fin).to_vec();
+            }
+            let leidos = tokio::time::timeout(TIMEOUT, self.stream.read_buf(&mut self.buf))
+                .await
+                .expect("el servidor no respondió a tiempo")
+                .unwrap();
+            assert!(leidos > 0, "el servidor cerró la conexión antes de tiempo");
+        }
+    }
+}
+
+/// El entero de una respuesta de tipo integer, sin el prefijo ':'.
+fn entero(respuesta: &[u8]) -> i64 {
+    String::from_utf8_lossy(respuesta)
+        .trim()
+        .trim_start_matches(':')
+        .parse()
+        .expect("respuesta no numérica")
+}
+
+/// Levanta un servidor real y devuelve la dirección.
+async fn servidor() -> (SocketAddr, tokio_util::sync::CancellationToken) {
+    let (direccion, token, _tarea) = spawn_test_listener(4).await;
+    (direccion, token)
+}
+
+// ------------------------------------------------------ T7.2 ciclo completo
+
+#[tokio::test]
+async fn el_ciclo_completo_sobre_tcp() {
+    let (direccion, token) = servidor().await;
+    let mut cliente = Cliente::conectar(direccion).await;
+
+    // SET crea la clave.
+    assert_eq!(
+        cliente.ejecutar(&["SET", "k", "v"]).await,
+        b"+OK\r\n".to_vec()
+    );
+    // GET devuelve el valor.
+    assert_eq!(
+        cliente.ejecutar(&["GET", "k"]).await,
+        b"$1\r\nv\r\n".to_vec()
+    );
+    // Sin TTL: -1 (RNF-04.2).
+    assert_eq!(cliente.ejecutar(&["TTL", "k"]).await, b":-1\r\n".to_vec());
+    assert_eq!(cliente.ejecutar(&["PTTL", "k"]).await, b":-1\r\n".to_vec());
+    // EXPIRE aplica el TTL.
+    assert_eq!(
+        cliente.ejecutar(&["EXPIRE", "k", "30"]).await,
+        b":1\r\n".to_vec()
+    );
+    let ttl = entero(&cliente.ejecutar(&["TTL", "k"]).await);
+    assert!((29..=30).contains(&ttl), "ttl inesperado: {ttl}");
+    // EXISTS cuenta la clave.
+    assert_eq!(cliente.ejecutar(&["EXISTS", "k"]).await, b":1\r\n".to_vec());
+    // DEL la elimina.
+    assert_eq!(cliente.ejecutar(&["DEL", "k"]).await, b":1\r\n".to_vec());
+    assert_eq!(cliente.ejecutar(&["EXISTS", "k"]).await, b":0\r\n".to_vec());
+    // Y GET devuelve bulk nil.
+    assert_eq!(cliente.ejecutar(&["GET", "k"]).await, b"$-1\r\n".to_vec());
+
+    token.cancel();
+}
+
+#[tokio::test]
+async fn los_contadores_incr_y_decr() {
+    let (direccion, token) = servidor().await;
+    let mut cliente = Cliente::conectar(direccion).await;
+
+    assert_eq!(cliente.ejecutar(&["INCR", "c"]).await, b":1\r\n".to_vec());
+    assert_eq!(cliente.ejecutar(&["INCR", "c"]).await, b":2\r\n".to_vec());
+    assert_eq!(cliente.ejecutar(&["DECR", "c"]).await, b":1\r\n".to_vec());
+    assert_eq!(cliente.ejecutar(&["DECR", "c"]).await, b":0\r\n".to_vec());
+
+    token.cancel();
+}
+
+#[tokio::test]
+async fn set_con_ex_y_con_px_fijan_el_ttl() {
+    let (direccion, token) = servidor().await;
+    let mut cliente = Cliente::conectar(direccion).await;
+
+    // EX cuenta segundos.
+    assert_eq!(
+        cliente.ejecutar(&["SET", "e", "v", "EX", "60"]).await,
+        b"+OK\r\n".to_vec()
+    );
+    let ttl = entero(&cliente.ejecutar(&["TTL", "e"]).await);
+    assert!((59..=60).contains(&ttl), "ttl inesperado: {ttl}");
+
+    // PX cuenta milisegundos.
+    assert_eq!(
+        cliente.ejecutar(&["SET", "p", "v", "PX", "60000"]).await,
+        b"+OK\r\n".to_vec()
+    );
+    let ttl = entero(&cliente.ejecutar(&["TTL", "p"]).await);
+    assert!((59..=60).contains(&ttl), "ttl inesperado: {ttl}");
+
+    // El PTTL está dentro del rango esperado.
+    let pttl = entero(&cliente.ejecutar(&["PTTL", "p"]).await);
+    assert!(pttl > 0 && pttl <= 60_000, "pttl inesperado: {pttl}");
+
+    // SET sin opciones quita el TTL previo (RF-02.8).
+    assert_eq!(
+        cliente.ejecutar(&["SET", "e", "v"]).await,
+        b"+OK\r\n".to_vec()
+    );
+    assert_eq!(cliente.ejecutar(&["TTL", "e"]).await, b":-1\r\n".to_vec());
+
+    token.cancel();
+}
+
+#[tokio::test]
+async fn un_valor_no_entero_produce_el_error_de_redis() {
+    let (direccion, token) = servidor().await;
+    let mut cliente = Cliente::conectar(direccion).await;
+
+    cliente.ejecutar(&["SET", "k", "abc"]).await;
+    assert_eq!(
+        cliente.ejecutar(&["INCR", "k"]).await,
+        b"-ERR value is not an integer or out of range\r\n".to_vec()
+    );
+    // La clave queda intacta (RF-02.17).
+    assert_eq!(
+        cliente.ejecutar(&["GET", "k"]).await,
+        b"$3\r\nabc\r\n".to_vec()
+    );
+
+    token.cancel();
+}
+
+#[tokio::test]
+async fn ping_con_y_sin_mensaje() {
+    let (direccion, token) = servidor().await;
+    let mut cliente = Cliente::conectar(direccion).await;
+
+    assert_eq!(cliente.ejecutar(&["PING"]).await, b"+PONG\r\n".to_vec());
+    assert_eq!(
+        cliente.ejecutar(&["PING", "hola"]).await,
+        b"$4\r\nhola\r\n".to_vec()
+    );
+
+    token.cancel();
+}
+
+#[tokio::test]
+async fn los_valores_son_binarios() {
+    let (direccion, token) = servidor().await;
+    let mut cliente = Cliente::conectar(direccion).await;
+
+    // Un payload que no es UTF-8 (RF-01.9).
+    let mut frame = b"*3\r\n$3\r\nSET\r\n$1\r\nb\r\n$3\r\n".to_vec();
+    frame.extend_from_slice(&[0x00, 0xff, 0xfe]);
+    frame.extend_from_slice(b"\r\n");
+    assert_eq!(cliente.enviar(&frame).await, b"+OK\r\n".to_vec());
+
+    // GET devuelve el payload byte a byte.
+    assert_eq!(
+        cliente.ejecutar(&["GET", "b"]).await,
+        b"$3\r\n\x00\xff\xfe\r\n".to_vec()
+    );
+
+    token.cancel();
+}
+
+#[tokio::test]
+async fn los_sentinelas_y_las_claves_multiples() {
+    let (direccion, token) = servidor().await;
+    let mut cliente = Cliente::conectar(direccion).await;
+
+    // Una clave inexistente: -2 (RNF-04.2).
+    assert_eq!(
+        cliente.ejecutar(&["TTL", "no-existe"]).await,
+        b":-2\r\n".to_vec()
+    );
+    assert_eq!(
+        cliente.ejecutar(&["PTTL", "no-existe"]).await,
+        b":-2\r\n".to_vec()
+    );
+
+    // DEL y EXISTS aceptan varias claves.
+    cliente.ejecutar(&["SET", "a", "1"]).await;
+    cliente.ejecutar(&["SET", "b", "2"]).await;
+    assert_eq!(
+        cliente.ejecutar(&["DEL", "a", "b"]).await,
+        b":2\r\n".to_vec()
+    );
+    assert_eq!(
+        cliente.ejecutar(&["EXISTS", "a", "b"]).await,
+        b":0\r\n".to_vec()
+    );
+
+    token.cancel();
+}
+
+#[tokio::test]
+async fn un_error_de_arity_no_cierra_la_conexion() {
+    let (direccion, token) = servidor().await;
+    let mut cliente = Cliente::conectar(direccion).await;
+
+    let respuesta = cliente.ejecutar(&["GET"]).await;
+    assert_eq!(
+        respuesta,
+        b"-ERR wrong number of arguments for 'GET' command\r\n".to_vec()
+    );
+    // La conexión sigue viva (RF-01.6).
+    assert_eq!(cliente.ejecutar(&["PING"]).await, b"+PONG\r\n".to_vec());
+
+    token.cancel();
+}
+
+#[tokio::test]
+async fn un_error_de_protocolo_cierra_la_conexion() {
+    let (direccion, token) = servidor().await;
+    let mut cliente = Cliente::conectar(direccion).await;
+
+    // Un comando inline no es un array RESP (RF-01.4).
+    let respuesta = cliente.enviar(b"+PING\r\n").await;
+    assert!(
+        respuesta.starts_with(b"-ERR protocol error:"),
+        "respuesta inesperada: {respuesta:?}"
+    );
+
+    // Y la conexión se cierra de forma ordenada (RF-01.12).
+    let mut buf = [0u8; 1];
+    let leidos = tokio::time::timeout(TIMEOUT, cliente.stream.read(&mut buf))
+        .await
+        .expect("el servidor no cerró la conexión")
+        .unwrap();
+    assert_eq!(leidos, 0, "la conexión debería haberse cerrado");
+
+    token.cancel();
+}

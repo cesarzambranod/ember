@@ -1,21 +1,17 @@
 //! Configuración, ciclo de vida y apagado ordenado del servidor.
 //!
-//! El apagado se prueba con un `CancellationToken` explícito, sin depender de
-//! la señal real `Ctrl+C` (RNF-03.3), y el listener usa un puerto efímero
+//! El apagado se prueba con un $CancellationToken$ explícito, sin depender de
+//! la señal real $Ctrl+C$ (RNF-03.3), y el listener usa un puerto efímero
 //! (RNF-03.2).
 
 mod support;
 
 use std::process::Command;
-use std::time::Duration;
 
 use ember::config::{self, CliArgs, ConfigError};
-use support::MapEnv;
+use support::{spawn_test_listener, MapEnv, TIMEOUT};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-
-/// Espera acotada para las esperas de red.
-const TIMEOUT: Duration = Duration::from_secs(5);
 
 // ------------------------------------------------------------ T6.1 parseo CLI
 
@@ -167,11 +163,11 @@ fn un_valor_fuera_de_rango_sale_con_codigo_2() {
     assert!(!salida.stderr.is_empty(), "el error va a stderr");
 }
 
-// ------------------------------------------------------ T6.4 y T6.6 servidor
+// --------------------------------------- T6.4, T6.6 y T7.3 servidor y apagado
 
 #[tokio::test]
 async fn el_servidor_acepta_y_responde() {
-    let (direccion, token, tarea) = support::spawn_test_server(4).await;
+    let (direccion, token, tarea) = spawn_test_listener(4).await;
 
     let mut cliente = TcpStream::connect(direccion).await.unwrap();
     cliente.write_all(b"*1\r\n$4\r\nPING\r\n").await.unwrap();
@@ -194,7 +190,7 @@ async fn el_servidor_acepta_y_responde() {
 
 #[tokio::test]
 async fn la_cancelacion_cierra_el_listener_y_los_clientes() {
-    let (direccion, token, tarea) = support::spawn_test_server(2).await;
+    let (direccion, token, tarea) = spawn_test_listener(2).await;
 
     let mut cliente = TcpStream::connect(direccion).await.unwrap();
     cliente.write_all(b"*1\r\n$4\r\nPING\r\n").await.unwrap();
@@ -208,14 +204,14 @@ async fn la_cancelacion_cierra_el_listener_y_los_clientes() {
     // Apagado: el token explícito hace de Ctrl+C (RNF-03.3).
     token.cancel();
 
-    // El cliente ve el cierre de la conexión (RF-06.14).
+    // El cliente ocioso ve el cierre de la conexión (RF-06.14).
     let leidos = tokio::time::timeout(TIMEOUT, cliente.read(&mut buf))
         .await
         .expect("el cliente no vio el cierre")
         .unwrap();
     assert_eq!(leidos, 0, "la conexión debería haberse cerrado");
 
-    // Y el servidor termina con los sweepers y los clientes ya cerrados
+    // Y el servidor termina: con él, los sweepers y las tareas de conexión
     // (RF-06.10, RF-06.15).
     let salida = tokio::time::timeout(TIMEOUT, tarea)
         .await
@@ -225,8 +221,45 @@ async fn la_cancelacion_cierra_el_listener_y_los_clientes() {
 }
 
 #[tokio::test]
+async fn el_listener_se_cierra_al_cancelar() {
+    let (direccion, token, mut tarea) = spawn_test_listener(2).await;
+
+    // El servidor está vivo: acepta una conexión.
+    let mut cliente = TcpStream::connect(direccion).await.unwrap();
+    cliente.write_all(b"*1\r\n$4\r\nPING\r\n").await.unwrap();
+    let mut buf = [0u8; 7];
+    tokio::time::timeout(TIMEOUT, cliente.read_exact(&mut buf))
+        .await
+        .expect("el servidor no respondió")
+        .unwrap();
+    assert_eq!(&buf, b"+PONG\r\n");
+
+    // Tras la cancelación el servidor termina: con él se caen el listener y
+    // los sweepers (RF-06.10, RF-06.14).
+    //
+    // No se comprueba con un connect nuevo: el puerto efímero puede ser
+    // reasignado a otro test que corre en paralelo (RNF-03.2) y la prueba
+    // sería intermitente. La garantía es que la tarea que tenía el listener
+    // terminó, y el listener se cae con ella.
+    token.cancel();
+    tokio::time::timeout(TIMEOUT, &mut tarea)
+        .await
+        .expect("el servidor no terminó")
+        .unwrap()
+        .unwrap();
+
+    // Y el cliente ocioso quedó desconectado.
+    let leidos = tokio::time::timeout(TIMEOUT, cliente.read(&mut buf))
+        .await
+        .expect("el cliente no vio el cierre")
+        .unwrap();
+    assert_eq!(leidos, 0, "la conexión debería haberse cerrado");
+    assert!(direccion.ip().is_loopback());
+}
+
+#[tokio::test]
 async fn el_listener_escucha_en_loopback() {
-    let (direccion, token, tarea) = support::spawn_test_server(1).await;
+    let (direccion, token, tarea) = spawn_test_listener(1).await;
     // Nunca en 0.0.0.0 (RF-06.7).
     assert!(
         direccion.ip().is_loopback(),
