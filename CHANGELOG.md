@@ -4,6 +4,43 @@ Registro de los cambios de Ember. El formato sigue
 [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) y el versionado
 [semántico](https://semver.org/lang/es/).
 
+## Unreleased
+
+### Added
+
+- **H11 — Instalación documentada, metadata del crate y CI** ([#15](https://github.com/cesarzambranod/ember/pull/15), `15b5461`):
+  sección `## Instalación` en el README (solo código fuente, sin inventar vías que no
+  existen), metadata de publicación en `Cargo.toml` (`readme`, `repository`,
+  `keywords`, `rust-version`) y un workflow de CI con fmt, clippy, tests, doc-tests,
+  documentación sin warnings y un smoke test que arranca el binario y le manda un `PING` por RESP.
+
+- **H12 — Dirección de escucha configurable con default loopback** ([#16](https://github.com/cesarzambranod/ember/pull/16), `fcfe9ef`):
+  `--bind` / `EMBER_BIND` (solo IPs literales) con default `127.0.0.1`,
+  `ConfigError::NotAnAddress` y la advertencia de que exponer el bind deja el servicio sin
+  `AUTH` ni cifrado.
+
+- **H13 — Imagen oficial de Docker y pipeline de publicación** ([#17](https://github.com/cesarzambranod/ember/pull/17), `d82fea3`):
+  `Dockerfile` multi-etapa (usuario sin privilegios, `EXPOSE 6379`) y un workflow que
+  publica en GHCR al taguear y en Docker Hub si existen los secretos, con smoke test del
+  contenedor.
+
+- **H14 — Comparativa con Redis 7.4, benchmark y tablero de pendientes** ([#18](https://github.com/cesarzambranod/ember/pull/18), `1b54464`):
+  `BENCHMARKS.md` versionado con la medición, el catálogo real de Redis 7.4.12 (250 comandos
+  + 129 subcomandos) y un tablero con las historias pendientes.
+
+- **H15 — Lote 1 de los comandos que faltaban** ([#19](https://github.com/cesarzambranod/ember/pull/19)): `SET` con `NX`, `XX` y `KEEPTTL`,
+  `PERSIST`, `TYPE`, `DBSIZE`, `FLUSHDB`, `INCRBY`, `DECRBY`, `MGET` y `MSET`,
+  con la semántica de Redis: respuestas byte a byte, `NX`/`XX` dejan la clave intacta si la
+  condición no se cumple y responden bulk nil en lugar de `+OK`, y `KEEPTTL`
+  conserva el vencimiento previo de la clave.
+- **`scripts/benchmark_crud.py`**: cliente RESP propio, sin dependencias, para medir el CRUD
+  secuencial contra Ember y contra Redis con los mismos parámetros.
+
+### Changed
+
+- Un `SET` con argumentos de más responde `-ERR syntax error` en lugar de un error de
+  aridad, como en Redis (desviación #19).
+
 ## 0.1.0 - 2026-12-17
 
 Primer release del MVP: Ember, un motor de caché y base de datos clave-valor **en memoria**, al

@@ -20,9 +20,10 @@ use bytes::Bytes;
 
 use crate::error::EmberError;
 use crate::protocol::{
-    encode_bulk, encode_bulk_nil, encode_error, encode_integer, encode_simple_string,
+    encode_bulk, encode_bulk_array, encode_bulk_nil, encode_error, encode_integer,
+    encode_simple_string,
 };
-use crate::store::{EmberStore, Ttl};
+use crate::store::{EmberStore, SetOptions, Ttl};
 
 /// Un comando del protocolo, ya parseado y validado.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,7 +38,7 @@ pub enum Command {
         /// Clave a leer.
         key: Bytes,
     },
-    /// `SET <clave> <valor> [EX <segundos> | PX <milisegundos>]`.
+    /// `SET <clave> <valor> [EX <segundos> | PX <milisegundos>] [NX | XX] [KEEPTTL]`.
     Set {
         /// Clave a escribir.
         key: Bytes,
@@ -45,6 +46,8 @@ pub enum Command {
         value: Bytes,
         /// TTL opcional; `None` quita el TTL previo (RF-02.8).
         ttl: Option<Duration>,
+        /// Opciones `NX`, `XX` y `KEEPTTL` (RF-02.25).
+        options: SetOptions,
     },
     /// `DEL <clave> [<clave> ...]`.
     Del {
@@ -82,6 +85,44 @@ pub enum Command {
     Decr {
         /// Clave del contador.
         key: Bytes,
+    },
+    /// `PERSIST <clave>`.
+    Persist {
+        /// Clave a la que quitarle el TTL.
+        key: Bytes,
+    },
+    /// `TYPE <clave>`.
+    Type {
+        /// Clave a consultar.
+        key: Bytes,
+    },
+    /// `DBSIZE`.
+    DbSize,
+    /// `FLUSHDB`.
+    FlushDb,
+    /// `INCRBY <clave> <delta>`.
+    IncrBy {
+        /// Clave del contador.
+        key: Bytes,
+        /// Delta a sumar.
+        delta: i64,
+    },
+    /// `DECRBY <clave> <delta>`.
+    DecrBy {
+        /// Clave del contador.
+        key: Bytes,
+        /// Delta a restar.
+        delta: i64,
+    },
+    /// `MGET <clave> [<clave> ...]`.
+    MGet {
+        /// Claves a leer.
+        keys: Vec<Bytes>,
+    },
+    /// `MSET <clave> <valor> [<clave> <valor> ...]`.
+    MSet {
+        /// Pares clave-valor a escribir.
+        pares: Vec<(Bytes, Bytes)>,
     },
 }
 
@@ -199,6 +240,79 @@ pub fn parse_command(args: &[Bytes]) -> Result<Command, EmberError> {
         };
     }
 
+    if nombre.eq_ignore_ascii_case("PERSIST") {
+        return match argumentos.len() {
+            1 => Ok(Command::Persist {
+                key: argumentos[0].clone(),
+            }),
+            _ => Err(EmberError::WrongArity { command: "PERSIST" }),
+        };
+    }
+
+    if nombre.eq_ignore_ascii_case("TYPE") {
+        return match argumentos.len() {
+            1 => Ok(Command::Type {
+                key: argumentos[0].clone(),
+            }),
+            _ => Err(EmberError::WrongArity { command: "TYPE" }),
+        };
+    }
+
+    if nombre.eq_ignore_ascii_case("DBSIZE") {
+        return match argumentos.len() {
+            0 => Ok(Command::DbSize),
+            _ => Err(EmberError::WrongArity { command: "DBSIZE" }),
+        };
+    }
+
+    if nombre.eq_ignore_ascii_case("FLUSHDB") {
+        return match argumentos.len() {
+            0 => Ok(Command::FlushDb),
+            _ => Err(EmberError::WrongArity { command: "FLUSHDB" }),
+        };
+    }
+
+    if nombre.eq_ignore_ascii_case("INCRBY") {
+        return match argumentos.len() {
+            2 => Ok(Command::IncrBy {
+                key: argumentos[0].clone(),
+                delta: parse_delta(&argumentos[1])?,
+            }),
+            _ => Err(EmberError::WrongArity { command: "INCRBY" }),
+        };
+    }
+
+    if nombre.eq_ignore_ascii_case("DECRBY") {
+        return match argumentos.len() {
+            2 => Ok(Command::DecrBy {
+                key: argumentos[0].clone(),
+                delta: parse_delta(&argumentos[1])?,
+            }),
+            _ => Err(EmberError::WrongArity { command: "DECRBY" }),
+        };
+    }
+
+    if nombre.eq_ignore_ascii_case("MGET") {
+        return match argumentos.len() {
+            0 => Err(EmberError::WrongArity { command: "MGET" }),
+            _ => Ok(Command::MGet {
+                keys: argumentos.to_vec(),
+            }),
+        };
+    }
+
+    if nombre.eq_ignore_ascii_case("MSET") {
+        // La cantidad de argumentos tiene que ser par y mayor que cero.
+        if argumentos.len() < 2 || argumentos.len() % 2 != 0 {
+            return Err(EmberError::WrongArity { command: "MSET" });
+        }
+        let pares = argumentos
+            .chunks(2)
+            .map(|par| (par[0].clone(), par[1].clone()))
+            .collect();
+        return Ok(Command::MSet { pares });
+    }
+
     Err(EmberError::UnknownCommand {
         command: nombre.to_string(),
     })
@@ -210,34 +324,62 @@ pub fn parse_command(args: &[Bytes]) -> Result<Command, EmberError> {
 /// inválido o un error de sintaxis no deja la clave modificada (RF-02.5,
 /// RF-02.6, RF-02.7, RF-02.24).
 fn parse_set(argumentos: &[Bytes]) -> Result<Command, EmberError> {
-    match argumentos.len() {
-        0 | 1 => Err(EmberError::WrongArity { command: "SET" }),
-        2 => Ok(Command::Set {
-            key: argumentos[0].clone(),
-            value: argumentos[1].clone(),
-            ttl: None,
-        }),
-        4 => {
-            let opcion = std::str::from_utf8(&argumentos[2]).map_err(|_| EmberError::Syntax)?;
-            let ttl = if opcion.eq_ignore_ascii_case("EX") {
-                Duration::from_secs(parse_set_ttl(&argumentos[3])?)
-            } else if opcion.eq_ignore_ascii_case("PX") {
-                Duration::from_millis(parse_set_ttl(&argumentos[3])?)
-            } else {
-                return Err(EmberError::Syntax);
-            };
-            Ok(Command::Set {
-                key: argumentos[0].clone(),
-                value: argumentos[1].clone(),
-                ttl: Some(ttl),
-            })
-        }
-        6 => {
-            // EX y PX juntos: error de sintaxis (RF-02.7).
-            Err(EmberError::Syntax)
-        }
-        _ => Err(EmberError::WrongArity { command: "SET" }),
+    if argumentos.len() < 2 {
+        return Err(EmberError::WrongArity { command: "SET" });
     }
+    let key = argumentos[0].clone();
+    let value = argumentos[1].clone();
+    let mut ttl: Option<Duration> = None;
+    let mut options = SetOptions::default();
+    let mut indice = 2;
+    while indice < argumentos.len() {
+        let opcion = std::str::from_utf8(&argumentos[indice]).map_err(|_| EmberError::Syntax)?;
+        if opcion.eq_ignore_ascii_case("EX") || opcion.eq_ignore_ascii_case("PX") {
+            // EX y PX juntos: error de sintaxis (RF-02.7).
+            if ttl.is_some() {
+                return Err(EmberError::Syntax);
+            }
+            let valor = argumentos.get(indice + 1).ok_or(EmberError::Syntax)?;
+            let cantidad = parse_set_ttl(valor)?;
+            ttl = Some(if opcion.eq_ignore_ascii_case("EX") {
+                Duration::from_secs(cantidad)
+            } else {
+                Duration::from_millis(cantidad)
+            });
+            indice += 2;
+            continue;
+        }
+        if opcion.eq_ignore_ascii_case("NX") {
+            options.nx = true;
+        } else if opcion.eq_ignore_ascii_case("XX") {
+            options.xx = true;
+        } else if opcion.eq_ignore_ascii_case("KEEPTTL") {
+            options.keep_ttl = true;
+        } else {
+            return Err(EmberError::Syntax);
+        }
+        indice += 1;
+    }
+    // NX y XX juntos: error de sintaxis (RF-02.25).
+    if options.nx && options.xx {
+        return Err(EmberError::Syntax);
+    }
+    Ok(Command::Set {
+        key,
+        value,
+        ttl,
+        options,
+    })
+}
+
+/// Parsea el delta de `INCRBY`/`DECRBY`: un entero `i64`.
+///
+/// Un valor no numerico produce el error de Redis (`NotAnInteger`).
+fn parse_delta(valor: &[u8]) -> Result<i64, EmberError> {
+    std::str::from_utf8(valor)
+        .ok()
+        .and_then(|texto| texto.parse::<i64>().ok())
+        .ok_or(EmberError::NotAnInteger)
 }
 
 /// Parsea el TTL de las opciones de `SET`: un entero >= 1.
@@ -280,9 +422,27 @@ pub fn execute_command(cmd: &Command, store: &EmberStore) -> Result<Bytes, Ember
             Some(valor) => encode_bulk(&valor),
             None => encode_bulk_nil(),
         },
-        Command::Set { key, value, ttl } => {
-            store.set(key.clone(), value.clone(), *ttl);
-            encode_simple_string("OK")
+        Command::Set {
+            key,
+            value,
+            ttl,
+            options,
+        } => {
+            // Todas las opciones pasan por set_with: es el unico camino que
+            // conoce KEEPTTL (conserva el vencimiento previo) y las
+            // condiciones NX/XX (que dejan la clave intacta si no se cumplen).
+            let escrito = store.set_with(key.clone(), value.clone(), *ttl, *options);
+            if options.nx || options.xx {
+                // Con NX o XX, Redis responde OK si se escribio y bulk nil si la
+                // condicion no se cumple.
+                if escrito {
+                    encode_simple_string("OK")
+                } else {
+                    encode_bulk_nil()
+                }
+            } else {
+                encode_simple_string("OK")
+            }
         }
         Command::Del { keys } => encode_integer(cantidad(store.del_many(keys))),
         Command::Exists { keys } => encode_integer(cantidad(store.exists_many(keys))),
@@ -305,6 +465,23 @@ pub fn execute_command(cmd: &Command, store: &EmberStore) -> Result<Bytes, Ember
         }
         Command::Incr { key } => encode_integer(store.incr(key)?),
         Command::Decr { key } => encode_integer(store.decr(key)?),
+        Command::Persist { key } => encode_integer(i64::from(store.persist(key))),
+        Command::Type { key } => encode_simple_string(match store.value_type(key) {
+            Some(tipo) => tipo,
+            None => "none",
+        }),
+        Command::DbSize => encode_integer(cantidad(store.len())),
+        Command::FlushDb => {
+            store.clear();
+            encode_simple_string("OK")
+        }
+        Command::IncrBy { key, delta } => encode_integer(store.incr_by(key, *delta)?),
+        Command::DecrBy { key, delta } => encode_integer(store.decr_by(key, *delta)?),
+        Command::MGet { keys } => encode_bulk_array(&store.get_many(keys)),
+        Command::MSet { pares } => {
+            store.set_many(pares);
+            encode_simple_string("OK")
+        }
     };
     Ok(respuesta)
 }
@@ -363,6 +540,22 @@ mod tests {
         }
     }
 
+    /// Construye el frame RESP esperado a partir de una plantilla.
+    ///
+    /// Cada `~` de la plantilla es un CRLF: las expectativas se leen igual que
+    /// las ve el cliente y sin escapes.
+    fn esperado(plantilla: &str) -> Vec<u8> {
+        let mut frame = Vec::new();
+        for byte in plantilla.bytes() {
+            if byte == b'~' {
+                frame.extend_from_slice(&[13, 10]);
+            } else {
+                frame.push(byte);
+            }
+        }
+        frame
+    }
+
     /// Un store con reloj manual, para que los TTL sean deterministas.
     fn store() -> (Arc<ManualClock>, EmberStore) {
         let clock = Arc::new(ManualClock::new());
@@ -406,7 +599,8 @@ mod tests {
             Some(Command::Set {
                 key: Bytes::from_static(b"k"),
                 value: Bytes::from_static(b"v"),
-                ttl: None
+                ttl: None,
+                options: SetOptions::default()
             })
         );
         assert_eq!(
@@ -467,7 +661,7 @@ mod tests {
                 command: "FOO".to_string()
             })
             .to_vec(),
-            b"-ERR unknown command 'FOO'\r\n".to_vec()
+            esperado("-ERR unknown command 'FOO'~").to_vec()
         );
     }
 
@@ -486,7 +680,6 @@ mod tests {
             ("GET", vec![]),
             ("GET", vec!["a", "b"]),
             ("SET", vec!["k"]),
-            ("SET", vec!["k", "v", "EX"]),
             ("TTL", vec![]),
             ("TTL", vec!["a", "b"]),
             ("PTTL", vec![]),
@@ -530,7 +723,8 @@ mod tests {
             Some(Command::Set {
                 key: Bytes::from_static(b"k"),
                 value: Bytes::from_static(b"v"),
-                ttl: Some(Duration::from_secs(30))
+                ttl: Some(Duration::from_secs(30)),
+                options: SetOptions::default()
             })
         );
     }
@@ -542,7 +736,8 @@ mod tests {
             Some(Command::Set {
                 key: Bytes::from_static(b"k"),
                 value: Bytes::from_static(b"v"),
-                ttl: Some(Duration::from_millis(1500))
+                ttl: Some(Duration::from_millis(1500)),
+                options: SetOptions::default()
             })
         );
     }
@@ -574,6 +769,15 @@ mod tests {
     }
 
     #[test]
+    fn set_con_una_opcion_sin_valor_produce_error_de_sintaxis() {
+        // Redis responde "syntax error" cuando falta el valor de EX (desviacion 19).
+        assert!(matches!(
+            parse_command(&args(&["SET", "k", "v", "EX"])),
+            Err(EmberError::Syntax)
+        ));
+    }
+
+    #[test]
     fn set_con_opcion_desconocida_produce_error_de_sintaxis() {
         assert!(matches!(
             parse_command(&args(&["SET", "k", "v", "XX", "10"])),
@@ -582,10 +786,11 @@ mod tests {
     }
 
     #[test]
-    fn set_con_argumentos_de_mas_produce_error_de_arity() {
+    fn set_con_argumentos_de_mas_produce_error_de_sintaxis() {
+        // Redis responde "syntax error" y no un error de aridad (desviacion 19).
         assert!(matches!(
             parse_command(&args(&["SET", "k", "v", "EX", "10", "extra"])),
-            Err(EmberError::WrongArity { command: "SET" })
+            Err(EmberError::Syntax)
         ));
     }
 
@@ -605,7 +810,10 @@ mod tests {
     #[test]
     fn ping_responde_pong() {
         let (_clock, store) = store();
-        assert_eq!(frame(&["PING"], &store).to_vec(), b"+PONG\r\n".to_vec());
+        assert_eq!(
+            frame(&["PING"], &store).to_vec(),
+            esperado("+PONG~").to_vec()
+        );
     }
 
     #[test]
@@ -613,7 +821,7 @@ mod tests {
         let (_clock, store) = store();
         assert_eq!(
             frame(&["PING", "hola"], &store).to_vec(),
-            b"$4\r\nhola\r\n".to_vec()
+            esperado("$4~hola~").to_vec()
         );
     }
 
@@ -623,7 +831,7 @@ mod tests {
         store.set(Bytes::from_static(b"k"), Bytes::from_static(b"valor"), None);
         assert_eq!(
             frame(&["GET", "k"], &store).to_vec(),
-            b"$5\r\nvalor\r\n".to_vec()
+            esperado("$5~valor~").to_vec()
         );
     }
 
@@ -632,7 +840,7 @@ mod tests {
         let (_clock, store) = store();
         assert_eq!(
             frame(&["GET", "no-existe"], &store).to_vec(),
-            b"$-1\r\n".to_vec()
+            esperado("$-1~").to_vec()
         );
     }
 
@@ -641,7 +849,7 @@ mod tests {
         let (_clock, store) = store();
         assert_eq!(
             frame(&["SET", "k", "v"], &store).to_vec(),
-            b"+OK\r\n".to_vec()
+            esperado("+OK~").to_vec()
         );
         assert_eq!(
             store.get(b"k").map(|valor| valor.to_vec()),
@@ -659,11 +867,14 @@ mod tests {
         );
         assert_eq!(
             frame(&["SET", "k", "v"], &store).to_vec(),
-            b"+OK\r\n".to_vec()
+            esperado("+OK~").to_vec()
         );
         // La clave ya no expira (RF-02.8).
         clock.advance(Duration::from_secs(120));
-        assert_eq!(frame(&["TTL", "k"], &store).to_vec(), b":-1\r\n".to_vec());
+        assert_eq!(
+            frame(&["TTL", "k"], &store).to_vec(),
+            esperado(":-1~").to_vec()
+        );
     }
 
     #[test]
@@ -675,7 +886,10 @@ mod tests {
             frame(&["DEL", "a", "b"], &store).to_vec(),
             b":2\r\n".to_vec()
         );
-        assert_eq!(frame(&["DEL", "a"], &store).to_vec(), b":0\r\n".to_vec());
+        assert_eq!(
+            frame(&["DEL", "a"], &store).to_vec(),
+            esperado(":0~").to_vec()
+        );
     }
 
     #[test]
@@ -698,14 +912,20 @@ mod tests {
         );
         clock.advance(Duration::from_millis(10_500));
         // Quedan 49.5 s: Redis redondea a 50 (RF-04.10).
-        assert_eq!(frame(&["TTL", "k"], &store).to_vec(), b":50\r\n".to_vec());
+        assert_eq!(
+            frame(&["TTL", "k"], &store).to_vec(),
+            esperado(":50~").to_vec()
+        );
     }
 
     #[test]
     fn ttl_de_una_clave_sin_ttl_responde_menos_uno() {
         let (_clock, store) = store();
         store.set(Bytes::from_static(b"k"), Bytes::from_static(b"v"), None);
-        assert_eq!(frame(&["TTL", "k"], &store).to_vec(), b":-1\r\n".to_vec());
+        assert_eq!(
+            frame(&["TTL", "k"], &store).to_vec(),
+            esperado(":-1~").to_vec()
+        );
     }
 
     #[test]
@@ -713,7 +933,7 @@ mod tests {
         let (_clock, store) = store();
         assert_eq!(
             frame(&["TTL", "no-existe"], &store).to_vec(),
-            b":-2\r\n".to_vec()
+            esperado(":-2~").to_vec()
         );
     }
 
@@ -728,7 +948,7 @@ mod tests {
         clock.advance(Duration::from_millis(10_000));
         assert_eq!(
             frame(&["PTTL", "k"], &store).to_vec(),
-            b":50000\r\n".to_vec()
+            esperado(":50000~").to_vec()
         );
     }
 
@@ -736,10 +956,13 @@ mod tests {
     fn pttl_repite_los_sentinelas_de_ttl() {
         let (_clock, store) = store();
         store.set(Bytes::from_static(b"k"), Bytes::from_static(b"v"), None);
-        assert_eq!(frame(&["PTTL", "k"], &store).to_vec(), b":-1\r\n".to_vec());
+        assert_eq!(
+            frame(&["PTTL", "k"], &store).to_vec(),
+            esperado(":-1~").to_vec()
+        );
         assert_eq!(
             frame(&["PTTL", "no-existe"], &store).to_vec(),
-            b":-2\r\n".to_vec()
+            esperado(":-2~").to_vec()
         );
     }
 
@@ -749,7 +972,7 @@ mod tests {
         store.set(Bytes::from_static(b"k"), Bytes::from_static(b"v"), None);
         assert_eq!(
             frame(&["EXPIRE", "k", "30"], &store).to_vec(),
-            b":1\r\n".to_vec()
+            esperado(":1~").to_vec()
         );
     }
 
@@ -758,7 +981,7 @@ mod tests {
         let (_clock, store) = store();
         assert_eq!(
             frame(&["EXPIRE", "no-existe", "30"], &store).to_vec(),
-            b":0\r\n".to_vec()
+            esperado(":0~").to_vec()
         );
     }
 
@@ -768,7 +991,7 @@ mod tests {
         store.set(Bytes::from_static(b"k"), Bytes::from_static(b"v"), None);
         assert_eq!(
             frame(&["EXPIRE", "k", "0"], &store).to_vec(),
-            b":1\r\n".to_vec()
+            esperado(":1~").to_vec()
         );
         assert!(store.get(b"k").is_none());
     }
@@ -776,14 +999,23 @@ mod tests {
     #[test]
     fn incr_responde_el_nuevo_valor() {
         let (_clock, store) = store();
-        assert_eq!(frame(&["INCR", "k"], &store).to_vec(), b":1\r\n".to_vec());
-        assert_eq!(frame(&["INCR", "k"], &store).to_vec(), b":2\r\n".to_vec());
+        assert_eq!(
+            frame(&["INCR", "k"], &store).to_vec(),
+            esperado(":1~").to_vec()
+        );
+        assert_eq!(
+            frame(&["INCR", "k"], &store).to_vec(),
+            esperado(":2~").to_vec()
+        );
     }
 
     #[test]
     fn decr_responde_el_nuevo_valor() {
         let (_clock, store) = store();
-        assert_eq!(frame(&["DECR", "k"], &store).to_vec(), b":-1\r\n".to_vec());
+        assert_eq!(
+            frame(&["DECR", "k"], &store).to_vec(),
+            esperado(":-1~").to_vec()
+        );
     }
 
     #[test]
@@ -792,7 +1024,7 @@ mod tests {
         store.set(Bytes::from_static(b"k"), Bytes::from_static(b"abc"), None);
         assert_eq!(
             frame(&["INCR", "k"], &store).to_vec(),
-            b"-ERR value is not an integer or out of range\r\n".to_vec()
+            esperado("-ERR value is not an integer or out of range~").to_vec()
         );
     }
 
@@ -806,7 +1038,7 @@ mod tests {
         );
         assert_eq!(
             frame(&["INCR", "k"], &store).to_vec(),
-            b"-ERR increment or decrement would overflow\r\n".to_vec()
+            esperado("-ERR increment or decrement would overflow~").to_vec()
         );
     }
 
@@ -816,7 +1048,7 @@ mod tests {
         store.set(Bytes::from_static(b"k"), Bytes::from_static(b"abc"), None);
         assert_eq!(
             frame(&["DECR", "k"], &store).to_vec(),
-            b"-ERR value is not an integer or out of range\r\n".to_vec()
+            esperado("-ERR value is not an integer or out of range~").to_vec()
         );
     }
 
@@ -830,5 +1062,223 @@ mod tests {
             Err(EmberError::NotAnInteger)
         ));
         Ok(())
+    }
+    // --------------------------------------- T11.6 SET con NX, XX y KEEPTTL
+
+    #[test]
+    fn set_con_nx_solo_escribe_si_la_clave_no_existe() {
+        let (_clock, store) = store();
+        assert_eq!(
+            frame(&["SET", "k", "v", "NX"], &store).to_vec(),
+            esperado("+OK~")
+        );
+        // La segunda escritura no cambia el valor.
+        assert_eq!(
+            frame(&["SET", "k", "v2", "NX"], &store).to_vec(),
+            esperado("$-1~")
+        );
+        assert_eq!(
+            store.get(b"k").map(|valor| valor.to_vec()),
+            Some(b"v".to_vec())
+        );
+    }
+
+    #[test]
+    fn set_con_xx_solo_escribe_si_la_clave_existe() {
+        let (_clock, store) = store();
+        // La clave no existe: no se escribe.
+        assert_eq!(
+            frame(&["SET", "k", "v", "XX"], &store).to_vec(),
+            esperado("$-1~")
+        );
+        assert!(store.get(b"k").is_none());
+
+        store.set(Bytes::from_static(b"k"), Bytes::from_static(b"antes"), None);
+        assert_eq!(
+            frame(&["SET", "k", "v", "XX"], &store).to_vec(),
+            esperado("+OK~")
+        );
+        assert_eq!(
+            store.get(b"k").map(|valor| valor.to_vec()),
+            Some(b"v".to_vec())
+        );
+    }
+
+    #[test]
+    fn set_con_nx_y_xx_juntos_produce_error_de_sintaxis() {
+        let (_clock, store) = store();
+        assert_eq!(
+            frame(&["SET", "k", "v", "NX", "XX"], &store).to_vec(),
+            esperado("-ERR syntax error~")
+        );
+    }
+
+    #[test]
+    fn set_con_keepttl_conserva_el_ttl_previo() {
+        let (clock, store) = store();
+        store.set(
+            Bytes::from_static(b"k"),
+            Bytes::from_static(b"v"),
+            Some(Duration::from_secs(60)),
+        );
+        clock.advance(Duration::from_secs(10));
+        assert_eq!(
+            frame(&["SET", "k", "v2", "KEEPTTL"], &store).to_vec(),
+            esperado("+OK~")
+        );
+        // Quedan 50 s: el vencimiento previo se conserva (RF-02.25).
+        assert_eq!(frame(&["TTL", "k"], &store).to_vec(), esperado(":50~"));
+    }
+
+    #[test]
+    fn set_acepta_las_opciones_en_cualquier_orden() {
+        let (_clock, store) = store();
+        assert_eq!(
+            frame(&["SET", "k", "v", "NX", "EX", "60"], &store).to_vec(),
+            esperado("+OK~")
+        );
+        assert_eq!(
+            frame(&["SET", "k2", "v", "EX", "60", "NX"], &store).to_vec(),
+            esperado("+OK~")
+        );
+        // Las dos claves existen y tienen TTL.
+        assert_eq!(frame(&["TTL", "k"], &store).to_vec(), esperado(":60~"));
+        assert_eq!(frame(&["TTL", "k2"], &store).to_vec(), esperado(":60~"));
+    }
+
+    // ------------------------------- T11.7 PERSIST, TYPE, DBSIZE y FLUSHDB
+
+    #[test]
+    fn persist_responde_uno_si_la_clave_tenia_ttl() {
+        let (_clock, store) = store();
+        store.set(
+            Bytes::from_static(b"k"),
+            Bytes::from_static(b"v"),
+            Some(Duration::from_secs(60)),
+        );
+        assert_eq!(frame(&["PERSIST", "k"], &store).to_vec(), esperado(":1~"));
+        assert_eq!(frame(&["TTL", "k"], &store).to_vec(), esperado(":-1~"));
+    }
+
+    #[test]
+    fn persist_responde_cero_sin_ttl_o_inexistente() {
+        let (_clock, store) = store();
+        store.set(Bytes::from_static(b"k"), Bytes::from_static(b"v"), None);
+        assert_eq!(frame(&["PERSIST", "k"], &store).to_vec(), esperado(":0~"));
+        assert_eq!(
+            frame(&["PERSIST", "no-existe"], &store).to_vec(),
+            esperado(":0~")
+        );
+    }
+
+    #[test]
+    fn type_responde_string_o_none() {
+        let (_clock, store) = store();
+        store.set(Bytes::from_static(b"k"), Bytes::from_static(b"v"), None);
+        assert_eq!(frame(&["TYPE", "k"], &store).to_vec(), esperado("+string~"));
+        assert_eq!(
+            frame(&["TYPE", "no-existe"], &store).to_vec(),
+            esperado("+none~")
+        );
+    }
+
+    #[test]
+    fn dbsize_responde_la_cantidad_de_claves() {
+        let (_clock, store) = store();
+        assert_eq!(frame(&["DBSIZE"], &store).to_vec(), esperado(":0~"));
+        store.set(Bytes::from_static(b"a"), Bytes::from_static(b"1"), None);
+        store.set(Bytes::from_static(b"b"), Bytes::from_static(b"2"), None);
+        assert_eq!(frame(&["DBSIZE"], &store).to_vec(), esperado(":2~"));
+    }
+
+    #[test]
+    fn flushdb_vacia_el_keyspace() {
+        let (_clock, store) = store();
+        store.set(Bytes::from_static(b"a"), Bytes::from_static(b"1"), None);
+        assert_eq!(frame(&["FLUSHDB"], &store).to_vec(), esperado("+OK~"));
+        assert_eq!(frame(&["DBSIZE"], &store).to_vec(), esperado(":0~"));
+        assert!(store.get(b"a").is_none());
+    }
+
+    // ------------------------------- T11.8 INCRBY, DECRBY, MGET y MSET
+
+    #[test]
+    fn incrby_y_decrby_mueven_el_contador() {
+        let (_clock, store) = store();
+        assert_eq!(
+            frame(&["INCRBY", "c", "5"], &store).to_vec(),
+            esperado(":5~")
+        );
+        assert_eq!(
+            frame(&["INCRBY", "c", "3"], &store).to_vec(),
+            esperado(":8~")
+        );
+        assert_eq!(
+            frame(&["DECRBY", "c", "4"], &store).to_vec(),
+            esperado(":4~")
+        );
+    }
+
+    #[test]
+    fn incrby_con_un_delta_no_numerico_produce_not_an_integer() {
+        let (_clock, store) = store();
+        assert_eq!(
+            frame(&["INCRBY", "c", "abc"], &store).to_vec(),
+            esperado("-ERR value is not an integer or out of range~")
+        );
+    }
+
+    #[test]
+    fn mget_devuelve_los_valores_en_el_orden_de_las_claves() {
+        let (_clock, store) = store();
+        store.set(Bytes::from_static(b"a"), Bytes::from_static(b"1"), None);
+        store.set(Bytes::from_static(b"b"), Bytes::from_static(b"2"), None);
+        assert_eq!(
+            frame(&["MGET", "a", "b"], &store).to_vec(),
+            esperado("*2~$1~1~$1~2~")
+        );
+    }
+
+    #[test]
+    fn mget_devuelve_bulk_nil_para_una_clave_inexistente() {
+        let (_clock, store) = store();
+        store.set(Bytes::from_static(b"a"), Bytes::from_static(b"1"), None);
+        assert_eq!(
+            frame(&["MGET", "a", "no-existe"], &store).to_vec(),
+            esperado("*2~$1~1~$-1~")
+        );
+    }
+
+    #[test]
+    fn mset_escribe_varias_claves() {
+        let (_clock, store) = store();
+        assert_eq!(
+            frame(&["MSET", "a", "1", "b", "2"], &store).to_vec(),
+            esperado("+OK~")
+        );
+        assert_eq!(
+            store.get(b"a").map(|valor| valor.to_vec()),
+            Some(b"1".to_vec())
+        );
+        assert_eq!(
+            store.get(b"b").map(|valor| valor.to_vec()),
+            Some(b"2".to_vec())
+        );
+    }
+
+    #[test]
+    fn mset_con_una_aridad_impar_produce_error_de_arity() {
+        assert!(matches!(
+            parse_command(&args(&["MSET", "a", "1", "b"])),
+            Err(EmberError::WrongArity { command: "MSET" })
+        ));
+    }
+
+    #[test]
+    fn mget_sin_claves_produce_error_de_arity() {
+        assert!(matches!(
+            parse_command(&args(&["MGET"])),
+            Err(EmberError::WrongArity { command: "MGET" })
+        ));
     }
 }

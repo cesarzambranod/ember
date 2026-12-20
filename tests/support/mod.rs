@@ -72,6 +72,22 @@ pub fn comando_frame(argumentos: &[&str]) -> Vec<u8> {
     frame
 }
 
+/// Construye un frame RESP esperado a partir de una plantilla.
+///
+/// Cada `~` de la plantilla es un CRLF: las expectativas se leen igual que
+/// las ve el cliente y sin escapes.
+pub fn respuesta(plantilla: &str) -> Vec<u8> {
+    let mut frame = Vec::new();
+    for byte in plantilla.bytes() {
+        if byte == b'~' {
+            frame.extend_from_slice(&[13, 10]);
+        } else {
+            frame.push(byte);
+        }
+    }
+    frame
+}
+
 /// Un servidor de pruebas sobre `tokio::io::duplex`.
 ///
 /// De un lado está el cliente que habla RESP; del otro, `handle_client`
@@ -180,10 +196,13 @@ impl TestServer {
     }
 }
 
-/// La posición del fin del primer frame RESP completo del buffer, si la hay.
+/// Los dos bytes del fin de linea del protocolo RESP: CR LF.
+const CRLF: [u8; 2] = [13, 10];
+
+/// La posicion del fin del primer frame RESP completo del buffer, si la hay.
 ///
-/// Reconoce los cinco tipos de respuesta: simple string, error, integer, bulk
-/// string y bulk nil.
+/// Reconoce los seis tipos de respuesta: simple string, error, integer, bulk
+/// string, bulk nil y array (que puede contener los anteriores).
 pub fn fin_de_frame(buf: &[u8]) -> Option<usize> {
     if buf.is_empty() {
         return None;
@@ -191,10 +210,10 @@ pub fn fin_de_frame(buf: &[u8]) -> Option<usize> {
     match buf[0] {
         b'+' | b'-' | b':' => buf
             .windows(2)
-            .position(|par| par == b"\r\n")
+            .position(|par| par == CRLF.as_slice())
             .map(|pos| pos + 2),
         b'$' => {
-            let fin_cabecera = buf.windows(2).position(|par| par == b"\r\n")?;
+            let fin_cabecera = buf.windows(2).position(|par| par == CRLF.as_slice())?;
             let largo: i64 = std::str::from_utf8(&buf[1..fin_cabecera])
                 .ok()?
                 .parse()
@@ -209,6 +228,23 @@ pub fn fin_de_frame(buf: &[u8]) -> Option<usize> {
             } else {
                 None
             }
+        }
+        b'*' => {
+            let fin_cabecera = buf.windows(2).position(|par| par == CRLF.as_slice())?;
+            let largo: i64 = std::str::from_utf8(&buf[1..fin_cabecera])
+                .ok()?
+                .parse()
+                .ok()?;
+            if largo < 0 {
+                return Some(fin_cabecera + 2);
+            }
+            let largo = usize::try_from(largo).ok()?;
+            let mut posicion = fin_cabecera + 2;
+            for _ in 0..largo {
+                let fin = fin_de_frame(&buf[posicion..])?;
+                posicion += fin;
+            }
+            Some(posicion)
         }
         _ => None,
     }
