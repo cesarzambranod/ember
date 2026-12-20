@@ -9,7 +9,8 @@ con `tokio`.
 - **Contadores**: `INCR`/`DECR` atómicos, sin Lost Update.
 - **Ciclo de vida**: apagado ordenado con `Ctrl+C` o `SIGTERM`.
 
-**Estado:** v0.1 (MVP) — 10 comandos, 191 tests.
+**Estado:** v0.1 (MVP) publicado, más el lote 1 de comandos de Redis (H15) — 18 comandos,
+221 tests.
 
 **Comparativa con Redis:** [benchmarks y brecha de comandos](BENCHMARKS.md).
 
@@ -103,6 +104,9 @@ operador, y por eso el default no cambia.
 | `SET <clave> <valor>` | `+OK` | **Quita** el TTL previo, como Redis. |
 | `SET <clave> <valor> EX <segundos>` | `+OK` | TTL en segundos. |
 | `SET <clave> <valor> PX <milisegundos>` | `+OK` | TTL en milisegundos. |
+| `SET <clave> <valor> NX` | `+OK` / bulk nil | Solo escribe si la clave **no** existe. |
+| `SET <clave> <valor> XX` | `+OK` / bulk nil | Solo escribe si la clave **existe**. |
+| `SET <clave> <valor> KEEPTTL` | `+OK` | Conserva el TTL previo de la clave. |
 | `DEL <clave> [<clave> ...]` | entero | Cantidad de claves efectivamente eliminadas. |
 | `EXISTS <clave> [<clave> ...]` | entero | Cantidad de claves existentes. |
 | `TTL <clave>` | entero | Segundos restantes, redondeados al entero más cercano; `-1` sin TTL, `-2` inexistente. |
@@ -110,10 +114,23 @@ operador, y por eso el default no cambia.
 | `EXPIRE <clave> <segundos>` | `:1` / `:0` | Con TTL ≤ 0 **borra** la clave y devuelve `:1`. |
 | `INCR <clave>` | entero | Crea la clave con `1` si no existe; preserva el TTL. |
 | `DECR <clave>` | entero | Crea la clave con `-1` si no existe; preserva el TTL. |
+| `INCRBY <clave> <delta>` | entero | Suma el delta al contador. |
+| `DECRBY <clave> <delta>` | entero | Resta el delta al contador. |
+| `PERSIST <clave>` | `:1` / `:0` | Quita el TTL de la clave. |
+| `TYPE <clave>` | simple string | `string` o `none`. |
+| `DBSIZE` | entero | Cantidad de claves del keyspace; las expiradas no cuentan. |
+| `FLUSHDB` | `+OK` | Borra todas las claves. |
+| `MGET <clave> [<clave> ...]` | array | Un elemento por clave, en el orden pedido; `$-1` para las inexistentes. |
+| `MSET <clave> <valor> [<clave> <valor> ...]` | `+OK` | Escribe varias claves de una vez. |
 
-`EX` y `PX` juntos son un error de sintaxis. `INCR`/`DECR` sobre un valor que no es un entero
-devuelven `-ERR value is not an integer or out of range`, y un desborde del rango de `i64`
-devuelve `-ERR increment or decrement would overflow`; en ambos casos la clave no se modifica.
+`EX` y `PX` juntos son un error de sintaxis, y `NX` y `XX` también son excluyentes
+entre sí. Como en Redis, un `SET` con argumentos de más o con una opción sin valor responde
+`-ERR syntax error`. Con `NX` o `XX` la respuesta es `+OK` si se escribe y bulk nil
+(`$-1`) si no, y en ese caso la clave queda intacta.
+
+`INCR`/`DECR` (y `INCRBY`/`DECRBY`) sobre un valor que no es un entero devuelven
+`-ERR value is not an integer or out of range`, y un desborde del rango de `i64` devuelve
+`-ERR increment or decrement would overflow`; en ambos casos la clave no se modifica.
 
 ## Ejemplos
 
@@ -124,6 +141,9 @@ redis-cli -p 6379 ttl k           # (integer) 60
 redis-cli -p 6379 incr contador   # (integer) 1
 redis-cli -p 6379 get k           # "v"
 redis-cli -p 6379 del k           # (integer) 1
+redis-cli -p 6379 set n v nx       # (integer) 1
+redis-cli -p 6379 type k           # string
+redis-cli -p 6379 mget k no-existe  # 1) "v" 2) (nil)
 ```
 
 ## Arquitectura

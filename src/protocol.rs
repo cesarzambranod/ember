@@ -64,6 +64,30 @@ pub fn encode_integer(value: i64) -> Bytes {
     out.freeze()
 }
 
+/// Codifica un array de bulk strings: `*<n>\r\n` seguido de cada elemento.
+///
+/// Cada elemento es un bulk string o un bulk nil (`$-1\r\n`), como en el
+/// `MGET` de Redis (RF-02.32).
+pub fn encode_bulk_array(elementos: &[Option<Bytes>]) -> Bytes {
+    let mut out = BytesMut::with_capacity(16 * elementos.len() + 16);
+    out.put_u8(b'*');
+    push_u64(&mut out, elementos.len() as u64);
+    out.put_slice(b"\r\n");
+    for elemento in elementos {
+        match elemento {
+            Some(valor) => {
+                out.put_u8(b'$');
+                push_u64(&mut out, valor.len() as u64);
+                out.put_slice(b"\r\n");
+                out.put_slice(valor);
+                out.put_slice(b"\r\n");
+            }
+            None => out.put_slice(b"$-1\r\n"),
+        }
+    }
+    out.freeze()
+}
+
 /// Codifica un error: `-ERR <mensaje>\r\n` (RF-01.8).
 pub fn encode_error(message: &str) -> Bytes {
     let mut out = BytesMut::with_capacity(message.len() + 8);
