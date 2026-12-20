@@ -11,6 +11,13 @@ keywords = ["redis", "cache", "key-value", "resp", "tokio"]
 categories = ["database-implementations", "caching", "network-programming"]
 rust-version = "1.85"
 
+# El target de biblioteca conserva el nombre `ember` aunque el paquete se
+# renombre a `ember-cache` al publicarlo: asi el cliente y los tests siguen
+# usando `use ember::...`.
+[lib]
+name = "ember"
+path = "src/lib.rs"
+
 [dependencies]
 bytes = "1"
 thiserror = "2"
