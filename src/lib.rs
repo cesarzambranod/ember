@@ -1,11 +1,13 @@
 //! Ember: motor de caché y base de datos clave-valor en memoria, estilo Redis.
 //!
-//! La biblioteca expone cuatro módulos:
+//! La biblioteca expone cinco módulos:
 //!
-//! - `protocol`: framing RESP incremental y encoders de respuesta.
+//! - `protocol`: framing RESP incremental, comandos inline y encoders de respuesta.
 //! - `error`: taxonomía `error::EmberError` y su mapeo a respuesta RESP.
-//! - `store`: particionado en shards, expiración TTL y contadores atómicos.
+//! - `store`: particionado en shards, expiración TTL, contadores atómicos e
+//!   iteración del keyspace.
 //! - `commands`: enum de comandos, parsing de aridad/opciones y ejecución.
+//! - `pattern`: matcher de patrones glob con la sintaxis de Redis.
 //!
 //! Las decisiones de diseño están en el documento local `specs/design.md`.
 
@@ -19,6 +21,7 @@ extern crate self as ember;
 pub mod commands;
 pub mod config;
 pub mod error;
+pub mod pattern;
 pub mod protocol;
 pub mod server;
 pub mod store;
@@ -80,9 +83,12 @@ where
         // consume nada cuando el frame esta incompleto (RF-01.2, RF-01.3), de
         // modo que los bytes que sobren quedan para la proxima lectura.
         loop {
-            match protocol::try_parse_array_of_bulk_strings(&mut entrada) {
+            match protocol::try_parse_command(&mut entrada) {
                 Ok(None) => break,
-                Ok(Some(args)) => {
+                // Una linea inline en blanco se ignora: no hay respuesta
+                // (RF-01.15).
+                Ok(Some(protocol::ComandoLeido::Ignorar)) => continue,
+                Ok(Some(protocol::ComandoLeido::Orden(args))) => {
                     let respuesta = responder(&args, &store);
                     if let Err(err) = salida.write_all(&respuesta).await {
                         let _ = salida.flush().await;

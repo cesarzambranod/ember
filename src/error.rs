@@ -31,6 +31,14 @@ pub enum EmberError {
     #[error("syntax error")]
     Syntax,
 
+    /// Cursor de `SCAN` que no es un entero decimal.
+    #[error("invalid cursor")]
+    InvalidCursor,
+
+    /// `COUNT` de `SCAN` que no es positivo.
+    #[error("COUNT must be > 0")]
+    InvalidCount,
+
     /// El valor almacenado no es un entero `i64` válido.
     #[error("value is not an integer or out of range")]
     NotAnInteger,
@@ -82,6 +90,16 @@ mod tests {
     #[test]
     fn display_syntax_es_el_de_redis() {
         assert_eq!(EmberError::Syntax.to_string(), "syntax error");
+    }
+
+    #[test]
+    fn display_invalid_cursor_coincide_con_redis() {
+        assert_eq!(EmberError::InvalidCursor.to_string(), "invalid cursor");
+    }
+
+    #[test]
+    fn display_invalid_count_coincide_con_redis() {
+        assert_eq!(EmberError::InvalidCount.to_string(), "COUNT must be > 0");
     }
 
     #[test]

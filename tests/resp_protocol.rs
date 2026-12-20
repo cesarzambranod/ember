@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use ember::store::EmberStore;
 use ember::EmberError;
-use support::TestServer;
+use support::{respuesta, TestServer};
 use tokio::io::{AsyncRead, AsyncWrite};
 
 /// Un socket que falla al leer: simula un error de I/O del cliente.
@@ -227,8 +227,9 @@ async fn un_bulk_sin_terminador_produce_error_de_protocolo() {
 async fn un_error_de_protocolo_cierra_la_conexion() {
     let mut servidor = servidor();
 
-    // Un comando inline no es un array RESP: es error de protocolo.
-    servidor.escribir(b"+PING\r\n").await;
+    // Un array RESP malformado sigue siendo un error de protocolo: el
+    // prefijo desconocido ya no lo es, porque es una orden inline (RF-01.4).
+    servidor.escribir(b"*1\r\n$abc\r\n").await;
 
     let recibidos = servidor.leer_hasta_eof().await;
     assert!(
@@ -240,6 +241,26 @@ async fn un_error_de_protocolo_cierra_la_conexion() {
         servidor.esperar().await,
         Err(EmberError::Protocol(_))
     ));
+}
+
+#[tokio::test]
+async fn una_orden_inline_produce_la_misma_respuesta_que_el_array() {
+    let mut servidor = servidor();
+
+    // Una linea de texto plano es una orden (RF-01.13).
+    servidor.escribir(b"PING\r\n").await;
+    let recibidos = servidor.leer(&respuesta("+PONG~")).await;
+    assert_eq!(recibidos, respuesta("+PONG~"));
+}
+
+#[tokio::test]
+async fn una_linea_inline_en_blanco_no_produce_respuesta() {
+    let mut servidor = servidor();
+
+    // La linea en blanco se ignora: la unica respuesta es la del PING (RF-01.15).
+    servidor.escribir(b"\r\nPING\r\n").await;
+    let recibidos = servidor.leer(&respuesta("+PONG~")).await;
+    assert_eq!(recibidos, respuesta("+PONG~"));
 }
 
 #[tokio::test]

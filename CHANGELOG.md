@@ -4,6 +4,23 @@ Registro de los cambios de Ember. El formato sigue
 [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) y el versionado
 [semántico](https://semver.org/lang/es/).
 
+## Unreleased
+
+### Added
+
+- **H16 — Iteración del keyspace: `SCAN`, `KEYS` y `RANDOMKEY`, y órdenes inline** ([#23](https://github.com/cesarzambranod/ember/pull/23)):
+  `SCAN` con cursor opaco, `MATCH` y `COUNT`; `KEYS` con patrón glob; y `RANDOMKEY`, que
+  sortea una clave uniforme del keyspace con un generador propio (sin dependencias nuevas).
+  El glob de Redis (`*`, `?`, `[abc]`, `[^abc]`, `[a-z]` y escapes) vive en el módulo nuevo
+  `src/pattern.rs`. El protocolo además acepta **órdenes inline** —una línea de texto plano,
+  como la que manda el `redis-cli` en modo interactivo— y una línea en blanco se ignora sin
+  responder.
+
+### Changed
+
+- Un prefijo que no sea `*` ya no es un error de protocolo: es una orden inline. Un array RESP
+  malformado sigue siéndolo.
+
 ## 0.2.0 - 2026-12-20
 
 Segundo release de Ember. El crate pasa a publicarse en crates.io con el nombre

@@ -17,6 +17,8 @@
 //! shard: son atomicas dentro de cada shard y no entre shards (RF-03.5, L-1).
 
 use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasher, Hasher};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -26,6 +28,7 @@ use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::EmberError;
+use crate::pattern::Pattern;
 
 /// Offset inicial de FNV-1a de 64 bits.
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
@@ -38,6 +41,19 @@ const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 /// El coste por tick es O(MAX_SAMPLES_PER_TICK) inspecciones por shard, nunca
 /// O(keyspace) (RF-04.3, RNF-01.3).
 pub const MAX_SAMPLES_PER_TICK: usize = 32;
+
+/// Multiplo del `COUNT` pedido que acota las claves inspeccionadas por una
+/// llamada de `SCAN`.
+///
+/// Sin este tope, un patron que no casa con nada convertiria la llamada en un
+/// recorrido O(keyspace) (RF-09.13).
+const MAX_INSPECCIONES_POR_LOTE: usize = 10;
+
+/// Desplazamiento del shard dentro del cursor de iteracion.
+///
+/// El cursor empaqueta `(shard, offset)`: los 32 bits altos son el shard y los
+/// 32 bits bajos, la posicion dentro de sus claves ordenadas.
+const CURSOR_SHIFT: u32 = 32;
 
 /// Reloj inyectable del store.
 ///
@@ -125,6 +141,13 @@ struct Shard {
 pub struct EmberStore {
     shards: Box<[Mutex<Shard>]>,
     clock: Arc<dyn Clock>,
+    /// Contador del generador de `RANDOMKEY`.
+    ///
+    /// Es un atómico y no un lock: el store solo tiene los locks de sus
+    /// shards (RF-03.3, RNF-01.1).
+    azar: AtomicU64,
+    /// Semilla por proceso del generador de `RANDOMKEY`.
+    semilla: u64,
 }
 
 impl EmberStore {
@@ -139,6 +162,14 @@ impl EmberStore {
     ///
     /// El numero minimo de shards es 1 (RF-03.7).
     pub fn with_clock(shards: usize, clock: Arc<dyn Clock>) -> Self {
+        Self::with_clock_and_seed(shards, clock, semilla_aleatoria())
+    }
+
+    /// Crea un store con `shards` shards, el reloj indicado y una semilla fija.
+    ///
+    /// La semilla fija hace que `RANDOMKEY` sea reproducible en los tests
+    /// (RNF-03.1).
+    pub fn with_clock_and_seed(shards: usize, clock: Arc<dyn Clock>, semilla: u64) -> Self {
         let count = shards.max(1);
         let mut shards = Vec::with_capacity(count);
         for _ in 0..count {
@@ -147,6 +178,8 @@ impl EmberStore {
         Self {
             shards: shards.into_boxed_slice(),
             clock,
+            azar: AtomicU64::new(0),
+            semilla,
         }
     }
 
@@ -392,6 +425,132 @@ impl EmberStore {
             shard.data.clear();
             shard.ttl_keys.clear();
         }
+    }
+
+    /// Recorre el keyspace a partir de un cursor y devuelve un lote de claves.
+    ///
+    /// El cursor es **opaco**: codifica el shard y la posicion dentro de el, y el
+    /// cliente solo lo reenvia (RF-09.2). Un cursor devuelto como `0` significa que
+    /// la iteracion termino.
+    ///
+    /// El lote trae como maximo `count` claves que casen con el patron. La
+    /// inspeccion esta acotada a `count * MAX_INSPECCIONES_POR_LOTE` claves por
+    /// llamada: un patron que no casa nada no puede convertir la llamada en un
+    /// recorrido O(keyspace) (RF-09.13).
+    ///
+    /// Cada shard se bloquea por separado y el lock se suelta antes de pasar al
+    /// siguiente: la iteracion no bloquea el keyspace (RF-09.8).
+    pub fn scan(&self, cursor: u64, count: usize, patron: Option<&Pattern>) -> (Vec<Bytes>, u64) {
+        let limite = count.max(1);
+        let maximo = limite.saturating_mul(MAX_INSPECCIONES_POR_LOTE);
+        let mut shard = (cursor >> CURSOR_SHIFT) as usize;
+        let mut offset = (cursor & 0xffff_ffff) as usize;
+        let mut claves: Vec<Bytes> = Vec::new();
+        let mut inspeccionadas = 0usize;
+
+        while shard < self.shards.len() && claves.len() < limite && inspeccionadas < maximo {
+            let now = self.clock.now();
+            let mut guard = lock_shard(&self.shards[shard]);
+            purgar_expiradas(&mut guard, now);
+
+            // Las claves del shard se ordenan para que el offset sea reanudable
+            // (L-11).
+            let mut ordenadas: Vec<Bytes> = guard.data.keys().cloned().collect();
+            ordenadas.sort_unstable();
+
+            while offset < ordenadas.len() && claves.len() < limite && inspeccionadas < maximo {
+                let clave = ordenadas[offset].clone();
+                offset += 1;
+                inspeccionadas += 1;
+                if patron.is_none_or(|p| p.coincide(&clave)) {
+                    claves.push(clave);
+                }
+            }
+
+            if offset >= ordenadas.len() {
+                // El shard se agoto: se sigue con el siguiente.
+                shard += 1;
+                offset = 0;
+            }
+        }
+
+        let siguiente = if shard >= self.shards.len() {
+            0
+        } else {
+            ((shard as u64) << CURSOR_SHIFT) | (offset as u64)
+        };
+        (claves, siguiente)
+    }
+
+    /// Devuelve todas las claves que casan con el patron.
+    ///
+    /// Es O(keyspace): el recorrido es por shard, pero el resultado es el keyspace
+    /// entero (L-12). `SCAN` es la alternativa para keyspaces grandes.
+    ///
+    /// Las claves salen ordenadas: el orden de iteracion del mapa no es estable
+    /// entre instancias, y una respuesta reproducible vale mas que una mas rapida
+    /// (RNF-03.1).
+    pub fn keys(&self, patron: Option<&Pattern>) -> Vec<Bytes> {
+        let mut claves: Vec<Bytes> = Vec::new();
+        for indice in 0..self.shards.len() {
+            let now = self.clock.now();
+            let mut guard = lock_shard(&self.shards[indice]);
+            purgar_expiradas(&mut guard, now);
+            for clave in guard.data.keys() {
+                if patron.is_none_or(|p| p.coincide(clave)) {
+                    claves.push(clave.clone());
+                }
+            }
+        }
+        claves.sort_unstable();
+        claves
+    }
+
+    /// Devuelve una clave del keyspace elegida al azar, o `None` si esta vacio.
+    ///
+    /// El sorteo es uniforme sobre las claves: se sortea un indice dentro del
+    /// keyspace y se localiza shard por shard (RF-09.12). El generador es propio
+    /// —el crate no agrega dependencias— y su estado es un `AtomicU64`, no un lock.
+    ///
+    /// Con la misma semilla el resultado es reproducible: las claves del shard se
+    /// ordenan antes de elegir una (L-11).
+    pub fn random_key(&self) -> Option<Bytes> {
+        let mut conteo: Vec<usize> = Vec::with_capacity(self.shards.len());
+        let mut total = 0usize;
+        for indice in 0..self.shards.len() {
+            let now = self.clock.now();
+            let mut guard = lock_shard(&self.shards[indice]);
+            purgar_expiradas(&mut guard, now);
+            let cantidad = guard.data.len();
+            conteo.push(cantidad);
+            total += cantidad;
+        }
+        if total == 0 {
+            return None;
+        }
+
+        let mut restante = self.sorteo(total);
+        for (shard, cantidad) in conteo.into_iter().enumerate() {
+            if restante < cantidad {
+                let guard = lock_shard(&self.shards[shard]);
+                // Las claves del shard se ordenan para que el sorteo sea
+                // reproducible con la misma semilla: el orden de iteracion
+                // del mapa no es estable entre instancias (L-11).
+                let mut ordenadas: Vec<Bytes> = guard.data.keys().cloned().collect();
+                ordenadas.sort_unstable();
+                return ordenadas.into_iter().nth(restante);
+            }
+            restante -= cantidad;
+        }
+        None
+    }
+
+    /// Sortea un indice uniforme en `[0, total)`.
+    fn sorteo(&self, total: usize) -> usize {
+        let contador = self.azar.fetch_add(1, Ordering::Relaxed);
+        let valor = mezclar(self.semilla ^ contador);
+        let rango = u64::try_from(total).unwrap_or(u64::MAX);
+        usize::try_from(valor % rango).unwrap_or(0)
     }
 
     /// Lee varias claves y devuelve los valores en el orden de las claves.
@@ -651,6 +810,52 @@ fn lock_shard(shard: &Mutex<Shard>) -> MutexGuard<'_, Shard> {
     shard.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Purga las claves expiradas de un shard: del mapa y del indice de TTL.
+///
+/// Se recorre el indice de TTL y no el mapa: el coste es O(claves con TTL) y no
+/// O(claves del shard) (RF-04.2, RF-09.7).
+fn purgar_expiradas(shard: &mut Shard, now: Instant) {
+    if shard.ttl_keys.is_empty() {
+        return;
+    }
+    let expiradas: Vec<Bytes> = shard
+        .ttl_keys
+        .iter()
+        .filter(|clave| {
+            shard
+                .data
+                .get(*clave)
+                .is_some_and(|entry| entry.is_expired(now))
+        })
+        .cloned()
+        .collect();
+    for clave in expiradas {
+        shard.data.remove(&clave);
+        shard.ttl_keys.remove(&clave);
+    }
+}
+
+/// Una semilla por proceso para el generador de `RANDOMKEY`.
+///
+/// Sale de `RandomState`, que siembra sus claves con el sistema operativo: no hace
+/// falta ningun crate de aleatoriedad (RNF-02.6).
+fn semilla_aleatoria() -> u64 {
+    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+    hasher.write_u64(0);
+    hasher.finish()
+}
+
+/// Mezcla un valor con la finalizacion de splitmix64.
+///
+/// Es un PRNG sin dependencias: el crate no puede agregar un generador de numeros
+/// aleatorios (RNF-02.6).
+fn mezclar(mut valor: u64) -> u64 {
+    valor = valor.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut z = valor;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
 /// Elimina la clave del shard si ya expiro.
 fn purge_expired(shard: &mut Shard, key: &[u8], now: Instant) {
     let expired = shard
@@ -1751,5 +1956,169 @@ mod tests {
             store.decr_by(b"c", i64::MIN),
             Err(EmberError::Overflow)
         ));
+    }
+
+    // ------------------------------------------------- iteración del keyspace
+
+    /// Llena el store con `cantidad` claves numeradas.
+    fn llenar(store: &EmberStore, cantidad: usize) {
+        for indice in 0..cantidad {
+            let clave = Bytes::from(format!("clave{indice:02}"));
+            store.set(clave, Bytes::from_static(b"v"), None);
+        }
+    }
+
+    #[test]
+    fn scan_devuelve_un_lote_y_un_cursor_distinto_de_cero() {
+        let store = EmberStore::with_clock(1, Arc::new(ManualClock::new()));
+        llenar(&store, 25);
+        let (lote, cursor) = store.scan(0, 10, None);
+        assert_eq!(lote.len(), 10);
+        assert_ne!(cursor, 0);
+    }
+
+    #[test]
+    fn una_iteracion_completa_cubre_todas_las_claves() {
+        let store = EmberStore::with_clock(4, Arc::new(ManualClock::new()));
+        llenar(&store, 25);
+        let mut vistas: Vec<Vec<u8>> = Vec::new();
+        let mut cursor = 0u64;
+        loop {
+            let (lote, siguiente) = store.scan(cursor, 7, None);
+            vistas.extend(lote.into_iter().map(|clave| clave.to_vec()));
+            cursor = siguiente;
+            if cursor == 0 {
+                break;
+            }
+        }
+        vistas.sort();
+        vistas.dedup();
+        assert_eq!(vistas.len(), 25);
+    }
+
+    #[test]
+    fn scan_sobre_un_keyspace_vacio_devuelve_el_cursor_cero() {
+        let store = EmberStore::with_clock(4, Arc::new(ManualClock::new()));
+        let (lote, cursor) = store.scan(0, 10, None);
+        assert!(lote.is_empty());
+        assert_eq!(cursor, 0);
+    }
+
+    #[test]
+    fn scan_con_patron_filtra_el_lote() {
+        let store = EmberStore::with_clock(1, Arc::new(ManualClock::new()));
+        store.set(Bytes::from_static(b"a:1"), Bytes::from_static(b"v"), None);
+        store.set(Bytes::from_static(b"a:2"), Bytes::from_static(b"v"), None);
+        store.set(Bytes::from_static(b"b:1"), Bytes::from_static(b"v"), None);
+        let patron = Pattern::new(b"a:*");
+        let (lote, cursor) = store.scan(0, 10, Some(&patron));
+        assert_eq!(lote.len(), 2);
+        assert_eq!(cursor, 0);
+    }
+
+    #[test]
+    fn scan_no_devuelve_claves_expiradas() {
+        let clock = Arc::new(ManualClock::new());
+        let store = EmberStore::with_clock(1, clock.clone());
+        store.set(Bytes::from_static(b"viva"), Bytes::from_static(b"v"), None);
+        store.set(
+            Bytes::from_static(b"muerta"),
+            Bytes::from_static(b"v"),
+            Some(Duration::from_secs(10)),
+        );
+        clock.advance(Duration::from_secs(20));
+        let (lote, _) = store.scan(0, 10, None);
+        assert_eq!(lote.len(), 1);
+        assert_eq!(lote[0], Bytes::from_static(b"viva"));
+    }
+
+    #[test]
+    fn scan_acota_las_inspecciones_por_lote() {
+        // Un patrón que no casa nada no puede convertir la llamada en un
+        // recorrido O(keyspace): el presupuesto corta el lote (RF-09.13).
+        let store = EmberStore::with_clock(1, Arc::new(ManualClock::new()));
+        llenar(&store, 200);
+        let patron = Pattern::new(b"nada:*");
+        let (lote, cursor) = store.scan(0, 10, Some(&patron));
+        assert!(lote.is_empty());
+        // El cursor sigue avanzado: la iteración puede continuar.
+        assert_ne!(cursor, 0);
+    }
+
+    #[test]
+    fn keys_devuelve_solo_las_claves_que_casan() {
+        let store = EmberStore::with_clock(2, Arc::new(ManualClock::new()));
+        store.set(Bytes::from_static(b"a:1"), Bytes::from_static(b"v"), None);
+        store.set(Bytes::from_static(b"a:2"), Bytes::from_static(b"v"), None);
+        store.set(Bytes::from_static(b"b:1"), Bytes::from_static(b"v"), None);
+        let mut claves = store.keys(Some(&Pattern::new(b"a:*")));
+        claves.sort();
+        assert_eq!(claves.len(), 2);
+        assert_eq!(claves[0], Bytes::from_static(b"a:1"));
+        assert_eq!(claves[1], Bytes::from_static(b"a:2"));
+    }
+
+    #[test]
+    fn keys_sin_patron_devuelve_todo_el_keyspace() {
+        let store = EmberStore::with_clock(2, Arc::new(ManualClock::new()));
+        llenar(&store, 5);
+        assert_eq!(store.keys(None).len(), 5);
+    }
+
+    #[test]
+    fn keys_no_devuelve_claves_expiradas() {
+        let clock = Arc::new(ManualClock::new());
+        let store = EmberStore::with_clock(1, clock.clone());
+        store.set(Bytes::from_static(b"viva"), Bytes::from_static(b"v"), None);
+        store.set(
+            Bytes::from_static(b"muerta"),
+            Bytes::from_static(b"v"),
+            Some(Duration::from_secs(10)),
+        );
+        clock.advance(Duration::from_secs(20));
+        assert_eq!(store.keys(None).len(), 1);
+    }
+
+    #[test]
+    fn random_key_devuelve_una_clave_del_keyspace() {
+        let store = EmberStore::with_clock(2, Arc::new(ManualClock::new()));
+        llenar(&store, 10);
+        let clave = store.random_key().expect("debería haber claves");
+        assert!(store.exists(&clave));
+    }
+
+    #[test]
+    fn random_key_es_none_si_el_keyspace_esta_vacio() {
+        let store = EmberStore::with_clock(2, Arc::new(ManualClock::new()));
+        assert!(store.random_key().is_none());
+    }
+
+    #[test]
+    fn random_key_es_reproducible_con_la_misma_semilla() {
+        let reloj = Arc::new(ManualClock::new());
+        let mut corridas: Vec<Vec<Vec<u8>>> = Vec::new();
+        for _ in 0..2 {
+            let store = EmberStore::with_clock_and_seed(2, reloj.clone(), 42);
+            llenar(&store, 10);
+            let mut claves: Vec<Vec<u8>> = Vec::new();
+            for _ in 0..5 {
+                claves.push(store.random_key().unwrap_or_default().to_vec());
+            }
+            corridas.push(claves);
+        }
+        assert_eq!(corridas[0], corridas[1]);
+    }
+
+    #[test]
+    fn random_key_no_devuelve_claves_expiradas() {
+        let clock = Arc::new(ManualClock::new());
+        let store = EmberStore::with_clock(1, clock.clone());
+        store.set(
+            Bytes::from_static(b"muerta"),
+            Bytes::from_static(b"v"),
+            Some(Duration::from_secs(10)),
+        );
+        clock.advance(Duration::from_secs(20));
+        assert!(store.random_key().is_none());
     }
 }
