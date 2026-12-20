@@ -13,8 +13,8 @@ con `tokio`.
 
 ## Instalación
 
-Ember hoy se distribuye **como código fuente**: no hay binario precompilado para descargar, ni
-imagen Docker, ni publicación en crates.io. Esta es la única vía de instalación disponible.
+Hay dos vías: **compilar desde el código fuente** o **usar la imagen oficial de Docker**. La
+publicación en crates.io todavía no está.
 
 ### Requisitos
 
@@ -44,6 +44,33 @@ En desarrollo:
 ```sh
 cargo run -- --port 6379
 ```
+
+### Con Docker
+
+La imagen oficial se publica en `ghcr.io/cesarzambranod/ember`:
+
+```sh
+docker pull ghcr.io/cesarzambranod/ember:latest
+docker run --rm -p 6379:6379 ghcr.io/cesarzambranod/ember:latest
+```
+
+El puerto del contenedor es `6379`; el de la máquina es el que se mapea con `-p`. Dentro del
+contenedor el servidor escucha en `0.0.0.0` (el loopback no es alcanzable desde el host), y para
+cambiar la dirección o los shards se pasan los flags después del nombre de la imagen:
+
+```sh
+docker run --rm -p 6380:6379 ghcr.io/cesarzambranod/ember:latest --shards 8
+```
+
+Sin descargar nada, se puede construir la imagen en local:
+
+```sh
+docker build -t ember .
+docker run --rm -p 6379:6379 ember
+```
+
+La imagen corre como usuario sin privilegios y expone solo el puerto del servidor. Como no hay
+`AUTH` ni cifrado (L-7), no la publiques en una red sin firewall.
 
 ## Configuración
 
