@@ -11,6 +11,8 @@ con `tokio`.
 
 **Estado:** v0.1 (MVP) — 10 comandos, 191 tests.
 
+**Comparativa con Redis:** [benchmarks y brecha de comandos](BENCHMARKS.md).
+
 ## Instalación
 
 Hay dos vías: **compilar desde el código fuente** o **usar la imagen oficial de Docker**. La
