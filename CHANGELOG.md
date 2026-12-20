@@ -4,7 +4,15 @@ Registro de los cambios de Ember. El formato sigue
 [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) y el versionado
 [semántico](https://semver.org/lang/es/).
 
-## Unreleased
+## 0.2.0 - 2026-12-20
+
+Segundo release de Ember. El crate pasa a publicarse en crates.io con el nombre
+**`ember-cache`** —el nombre `ember` ya estaba ocupado— y suma el primer lote de comandos
+de Redis que faltaban, un cliente de linea de comandos propio y la imagen oficial de Docker.
+
+Estado del release: 18 comandos, 240 tests, sin dependencias fuera de `bytes`, `thiserror`,
+`tokio` y `tokio-util`. El crate publica dos binarios: `ember` (el servidor) y
+`ember-cache-cli` (el cliente); la biblioteca conserva el nombre `ember`.
 
 ### Added
 
@@ -44,6 +52,10 @@ Registro de los cambios de Ember. El formato sigue
   `protocol.rs`.
 
 ### Changed
+
+- El paquete se publica como **`ember-cache`**: el nombre `ember` ya estaba tomado en
+  crates.io. La biblioteca sigue llamandose `ember` y los binarios son `ember` (servidor) y
+  `ember-cache-cli` (cliente), para no romper el `Dockerfile` ni los scripts que los invocan.
 
 - Un `SET` con argumentos de más responde `-ERR syntax error` en lugar de un error de
   aridad, como en Redis (desviación #19).

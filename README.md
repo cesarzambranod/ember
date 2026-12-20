@@ -9,15 +9,29 @@ con `tokio`.
 - **Contadores**: `INCR`/`DECR` atómicos, sin Lost Update.
 - **Ciclo de vida**: apagado ordenado con `Ctrl+C` o `SIGTERM`.
 
-**Estado:** v0.1 (MVP) publicado, más el lote 1 de comandos de Redis (H15) — 18 comandos,
-221 tests.
+**Estado:** v0.2.0 publicado — 18 comandos, 240 tests. El crate esta en
+[crates.io](https://crates.io/crates/ember-cache) con el nombre `ember-cache`.
 
 **Comparativa con Redis:** [benchmarks y brecha de comandos](BENCHMARKS.md).
 
 ## Instalación
 
-Hay dos vías: **compilar desde el código fuente** o **usar la imagen oficial de Docker**. La
-publicación en crates.io todavía no está.
+Hay tres vías: **instalar el crate de crates.io**, **compilar desde el código fuente** o
+**usar la imagen oficial de Docker**.
+
+### Desde crates.io
+
+```sh
+cargo install ember-cache
+```
+
+El paquete instala dos binarios: `ember`, el servidor, y `ember-cache-cli`, el cliente de
+linea de comandos. Para instalar solo uno:
+
+```sh
+cargo install ember-cache --bin ember
+cargo install ember-cache --bin ember-cache-cli
+```
 
 ### Requisitos
 
@@ -32,7 +46,7 @@ cd ember
 cargo build --release
 ```
 
-El binario queda en `target/release/ember`.
+El servidor queda en `target/release/ember` y el cliente en `target/release/ember-cache-cli`.
 
 ### Arrancar
 
@@ -134,6 +148,8 @@ entre sí. Como en Redis, un `SET` con argumentos de más o con una opción sin 
 
 ## Ejemplos
 
+Con `redis-cli`:
+
 ```sh
 redis-cli -p 6379 ping            # PONG
 redis-cli -p 6379 set k v ex 60   # OK
@@ -146,23 +162,36 @@ redis-cli -p 6379 type k           # string
 redis-cli -p 6379 mget k no-existe  # 1) "v" 2) (nil)
 ```
 
+Con el cliente propio:
+
+```sh
+ember-cache-cli --port 6379 PING             # PONG
+ember-cache-cli --port 6379 SET clave valor  # OK
+ember-cache-cli --port 6379 GET clave        # valor
+ember-cache-cli --port 6379 INCR contador    # 1
+ember-cache-cli --port 6379 DEL clave        # 1
+ember-cache-cli --port 6379 TYPE clave       # string
+```
+
 ## Cliente de linea de comandos
 
-El paquete trae tambien `ember-cache-cli`, un cliente propio para hablar con un servidor
-Ember sin depender de `redis-cli`:
+El paquete trae tambien el binario `ember-cache-cli`, un cliente propio para hablar con un
+servidor Ember sin depender de `redis-cli`:
 
 ```sh
 # Una orden por invocacion
-cargo run --bin ember-cache-cli -- --port 6379 PING
-cargo run --bin ember-cache-cli -- --port 6379 SET clave valor
-cargo run --bin ember-cache-cli -- --port 6379 MGET clave otra
+ember-cache-cli --port 6379 PING
+ember-cache-cli --port 6379 SET clave valor
+ember-cache-cli --port 6379 MGET clave otra
 
 # Un REPL: lee ordenes hasta EOF o QUIT
-cargo run --bin ember-cache-cli -- --port 6379
+ember-cache-cli --port 6379
 
 # Modo pipe: los frames crudos, para encadenar procesos
-echo PING | cargo run --bin ember-cache-cli -- --port 6379 --pipe
+echo PING | ember-cache-cli --port 6379 --pipe
 ```
+
+Desde el codigo fuente, el equivalente es `cargo run --bin ember-cache-cli -- <args>`.
 
 | Flag | Que hace |
 |---|---|
