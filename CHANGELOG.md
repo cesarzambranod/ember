@@ -36,6 +36,13 @@ Registro de los cambios de Ember. El formato sigue
 - **`scripts/benchmark_crud.py`**: cliente RESP propio, sin dependencias, para medir el CRUD
   secuencial contra Ember y contra Redis con los mismos parámetros.
 
+- **H30 — Cliente de linea de comandos `ember-cache-cli`** ([#20](https://github.com/cesarzambranod/ember/pull/20)): un binario que habla RESP
+  por TCP con los comandos que Ember soporta: una orden por invocacion, un REPL, el modo
+  `--pipe` (frames crudos) y el modo `--raw`. La salida es inline como la del
+  `redis-cli` y los codigos de salida son `0` (ok), `1` (error del servidor) y
+  `2` (error de uso). Sin dependencias nuevas: el cliente reutiliza el framing de
+  `protocol.rs`.
+
 ### Changed
 
 - Un `SET` con argumentos de más responde `-ERR syntax error` en lugar de un error de

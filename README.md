@@ -146,6 +146,41 @@ redis-cli -p 6379 type k           # string
 redis-cli -p 6379 mget k no-existe  # 1) "v" 2) (nil)
 ```
 
+## Cliente de linea de comandos
+
+El paquete trae tambien `ember-cache-cli`, un cliente propio para hablar con un servidor
+Ember sin depender de `redis-cli`:
+
+```sh
+# Una orden por invocacion
+cargo run --bin ember-cache-cli -- --port 6379 PING
+cargo run --bin ember-cache-cli -- --port 6379 SET clave valor
+cargo run --bin ember-cache-cli -- --port 6379 MGET clave otra
+
+# Un REPL: lee ordenes hasta EOF o QUIT
+cargo run --bin ember-cache-cli -- --port 6379
+
+# Modo pipe: los frames crudos, para encadenar procesos
+echo PING | cargo run --bin ember-cache-cli -- --port 6379 --pipe
+```
+
+| Flag | Que hace |
+|---|---|
+| `-p`, `--port <puerto>` | Puerto del servidor (default: `6379`). |
+| `--host <host>` | Direccion del servidor (default: `127.0.0.1`). |
+| `--url <url>` | `redis://<host>:<puerto>`; tiene prioridad sobre `--host` y `--port`. |
+| `--raw` | Muestra el frame crudo de la respuesta, sin interpretarlo. |
+| `--pipe` | Lee ordenes de `stdin` y escribe los frames crudos. |
+| `-h`, `--help` | Imprime la ayuda y sale con `0`. |
+
+La salida es inline, como la del `redis-cli`: `PONG`, `OK`, `1`, el valor del bulk
+string y `(nil)` para las claves inexistentes. Los enteros se muestran como numeros simples
+(`1`) y no como `(integer) 1`; los arrays se muestran con una linea numerada por elemento,
+como el `redis-cli` interactivo. El codigo de salida es `0` si todo fue bien, `1` si el
+servidor respondio con error o fallo la conexion y `2` si hay un error de uso.
+
+No agrega dependencias: el cliente reutiliza el framing de `protocol.rs`.
+
 ## Arquitectura
 
 ```
