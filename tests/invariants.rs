@@ -18,15 +18,53 @@ fn raiz() -> PathBuf {
 }
 
 /// Los archivos de $src/$, en orden estable.
+///
+/// El recorrido es **recursivo**: con el cliente de linea de comandos hay
+/// codigo de runtime dentro de $src/bin/$, y ese codigo tiene que cumplir los
+/// mismos invariantes que el resto (RNF-02.1).
 fn fuentes() -> Vec<PathBuf> {
-    let directorio = raiz().join("src");
-    let mut archivos: Vec<PathBuf> = fs::read_dir(&directorio)
-        .expect("no se pudo leer src/")
-        .filter_map(|entrada| entrada.ok().map(|e| e.path()))
-        .filter(|ruta| ruta.extension().is_some_and(|extension| extension == "rs"))
-        .collect();
+    let mut archivos = Vec::new();
+    collect(&raiz().join("src"), &mut archivos);
     archivos.sort();
     archivos
+}
+
+/// Agrega al vector los archivos .rs de un directorio y de sus subdirectorios.
+fn collect(directorio: &Path, archivos: &mut Vec<PathBuf>) {
+    let Ok(entradas) = fs::read_dir(directorio) else {
+        return;
+    };
+    for entrada in entradas.flatten() {
+        let ruta = entrada.path();
+        if ruta.is_dir() {
+            collect(&ruta, archivos);
+        } else if ruta.extension().is_some_and(|extension| extension == "rs") {
+            archivos.push(ruta);
+        }
+    }
+}
+
+/// Los puntos de entrada del crate: la biblioteca, el servidor y el cliente.
+///
+/// Cada uno tiene que prohibir el codigo inseguro (RNF-02.3).
+fn puntos_de_entrada() -> Vec<PathBuf> {
+    let src = raiz().join("src");
+    let mut puntos = vec![src.join("lib.rs"), src.join("main.rs")];
+    let Ok(entradas) = fs::read_dir(src.join("bin")) else {
+        return puntos;
+    };
+    for entrada in entradas.flatten() {
+        let ruta = entrada.path();
+        if ruta.is_dir() {
+            let main = ruta.join("main.rs");
+            if main.exists() {
+                puntos.push(main);
+            }
+        } else if ruta.extension().is_some_and(|extension| extension == "rs") {
+            puntos.push(ruta);
+        }
+    }
+    puntos
 }
 
 /// El contenido de un archivo.
@@ -228,12 +266,13 @@ fn seccion<'a>(manifiesto: &'a str, encabezado: &str) -> &'a str {
 // ------------------------------------------------- RNF-02.3 sin unsafe
 
 #[test]
-fn los_dos_puntos_de_entrada_prohiben_unsafe() {
-    for archivo in ["src/lib.rs", "src/main.rs"] {
-        let codigo = leer(&raiz().join(archivo));
+fn todos_los_puntos_de_entrada_prohiben_unsafe() {
+    for ruta in puntos_de_entrada() {
+        let codigo = leer(&ruta);
         assert!(
             codigo.contains("#![forbid(unsafe_code)]"),
-            "{archivo} no prohíbe unsafe_code (RNF-02.3)"
+            "{} no prohibe unsafe_code (RNF-02.3)",
+            nombre(&ruta)
         );
     }
 }

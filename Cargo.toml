@@ -1,9 +1,34 @@
 [package]
-name = "ember"
-version = "0.1.0"
+name = "ember-cache"
+version = "0.2.0"
 edition = "2021"
 description = "Redis-inspired, shard-partitioned in-memory engine in Rust (tokio) with RESP framing, TTL expiration and atomic counters."
 license = "MIT"
+readme = "README.md"
+repository = "https://github.com/cesarzambranod/ember"
+documentation = "https://docs.rs/ember-cache"
+keywords = ["redis", "cache", "key-value", "resp", "tokio"]
+categories = ["database-implementations", "caching", "network-programming"]
+rust-version = "1.85"
+autobins = false
+
+# El target de biblioteca conserva el nombre `ember` aunque el paquete se
+# publica como `ember-cache`: asi el cliente y los tests siguen usando
+# `use ember::...`.
+[lib]
+name = "ember"
+path = "src/lib.rs"
+
+# Los binarios se declaran a mano porque el nombre del paquete ya no puede
+# derivarlos: con `autobins = false` se evita que `src/main.rs` genere un
+# binario `ember-cache` duplicado. El servidor sigue llamandose `ember`.
+[[bin]]
+name = "ember"
+path = "src/main.rs"
+
+[[bin]]
+name = "ember-cache-cli"
+path = "src/bin/ember-cache-cli/main.rs"
 
 [dependencies]
 bytes = "1"

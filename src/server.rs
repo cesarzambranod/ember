@@ -114,7 +114,8 @@ impl Server {
 
 /// Levanta el servidor: store, sweepers y listener.
 ///
-/// El listener se abre en `127.0.0.1`, nunca en `0.0.0.0` (RF-06.7). El
+/// El listener se abre en la direccion configurada: `127.0.0.1` por default
+/// (RF-06.7); `--bind` permite exponerlo, con la advertencia de L-7. El
 /// puerto 0 de la configuración pide un puerto efímero al sistema (RNF-03.2).
 pub async fn bind(config: &Config, token: CancellationToken) -> Result<Server, ServerError> {
     let store = Arc::new(EmberStore::new(config.shards));
@@ -123,7 +124,7 @@ pub async fn bind(config: &Config, token: CancellationToken) -> Result<Server, S
         token.clone(),
     );
 
-    let direccion = SocketAddr::from(([127, 0, 0, 1], config.port));
+    let direccion = SocketAddr::new(config.bind, config.port);
     let listener = TcpListener::bind(direccion)
         .await
         .map_err(|fuente| ServerError::Bind { direccion, fuente })?;

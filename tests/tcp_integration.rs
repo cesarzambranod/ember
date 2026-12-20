@@ -8,7 +8,7 @@ mod support;
 use std::net::SocketAddr;
 
 use bytes::BytesMut;
-use support::{fin_de_frame, spawn_test_listener, TIMEOUT};
+use support::{fin_de_frame, respuesta, spawn_test_listener, TIMEOUT};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -275,6 +275,67 @@ async fn un_error_de_protocolo_cierra_la_conexion() {
         .expect("el servidor no cerró la conexión")
         .unwrap();
     assert_eq!(leidos, 0, "la conexión debería haberse cerrado");
+
+    token.cancel();
+}
+
+#[tokio::test]
+async fn los_comandos_del_lote_uno_funcionan_sobre_tcp() {
+    let (direccion, token) = servidor().await;
+    let mut cliente = Cliente::conectar(direccion).await;
+
+    // SET con NX responde con el entero, no con +OK.
+    assert_eq!(
+        cliente.ejecutar(&["SET", "k", "v", "NX"]).await,
+        respuesta("+OK~")
+    );
+    // La segunda escritura no cambia el valor.
+    assert_eq!(
+        cliente.ejecutar(&["SET", "k", "v2", "NX"]).await,
+        respuesta("$-1~")
+    );
+    assert_eq!(cliente.ejecutar(&["GET", "k"]).await, respuesta("$1~v~"));
+
+    // PERSIST saca el TTL de la clave.
+    cliente.ejecutar(&["SET", "t", "v", "EX", "60"]).await;
+    assert_eq!(cliente.ejecutar(&["PERSIST", "t"]).await, respuesta(":1~"));
+    assert_eq!(cliente.ejecutar(&["TTL", "t"]).await, respuesta(":-1~"));
+
+    // TYPE devuelve el tipo del valor.
+    assert_eq!(
+        cliente.ejecutar(&["TYPE", "k"]).await,
+        respuesta("+string~")
+    );
+    assert_eq!(
+        cliente.ejecutar(&["TYPE", "no-existe"]).await,
+        respuesta("+none~")
+    );
+
+    // INCRBY y DECRBY mueven el contador.
+    assert_eq!(
+        cliente.ejecutar(&["INCRBY", "c", "5"]).await,
+        respuesta(":5~")
+    );
+    assert_eq!(
+        cliente.ejecutar(&["DECRBY", "c", "2"]).await,
+        respuesta(":3~")
+    );
+
+    // MSET escribe varias claves y MGET las devuelve en orden.
+    assert_eq!(
+        cliente.ejecutar(&["MSET", "a", "1", "b", "2"]).await,
+        respuesta("+OK~")
+    );
+    assert_eq!(
+        cliente.ejecutar(&["MGET", "a", "b", "no-existe"]).await,
+        respuesta("*3~$1~1~$1~2~$-1~")
+    );
+
+    // DBSIZE cuenta las claves del keyspace.
+    assert_eq!(cliente.ejecutar(&["DBSIZE"]).await, respuesta(":5~"));
+    // FLUSHDB las borra.
+    assert_eq!(cliente.ejecutar(&["FLUSHDB"]).await, respuesta("+OK~"));
+    assert_eq!(cliente.ejecutar(&["DBSIZE"]).await, respuesta(":0~"));
 
     token.cancel();
 }

@@ -10,8 +10,13 @@
 //! La fuente del entorno es **inyectable** (`EnvSource`) para que los tests no
 //! dependan del estado global del proceso.
 
+use std::net::{IpAddr, Ipv4Addr};
+
 /// Puerto por defecto.
 pub const DEFAULT_PORT: u16 = 6379;
+
+/// Dirección de escucha por defecto: loopback.
+pub const DEFAULT_BIND: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 
 /// Cantidad de shards por defecto.
 pub const DEFAULT_SHARDS: usize = 16;
@@ -21,6 +26,9 @@ pub const DEFAULT_SWEEP_INTERVAL_MS: u64 = 100;
 
 /// Variable de entorno del puerto.
 pub const ENV_PORT: &str = "EMBER_PORT";
+
+/// Variable de entorno de la dirección de escucha.
+pub const ENV_BIND: &str = "EMBER_BIND";
 
 /// Variable de entorno de la cantidad de shards.
 pub const ENV_SHARDS: &str = "EMBER_SHARDS";
@@ -35,18 +43,25 @@ ember — motor de caché y base de datos clave-valor en memoria
 Uso: ember [OPCIONES]
 
 Opciones:
-  -p, --port <puerto>          Puerto de escucha en 127.0.0.1 (default: 6379)
+  -p, --port <puerto>          Puerto de escucha (default: 6379)
+      --bind <ip>              Dirección de escucha (default: 127.0.0.1)
   -s, --shards <cantidad>     Cantidad de shards del store (default: 16)
       --sweep-interval-ms <ms> Intervalo del barrido de expiración (default: 100)
   -h, --help                  Imprime esta ayuda y termina
 
 Variables de entorno (respaldo de la CLI):
-  EMBER_PORT, EMBER_SHARDS, EMBER_SWEEP_INTERVAL_MS";
+  EMBER_PORT, EMBER_BIND, EMBER_SHARDS, EMBER_SWEEP_INTERVAL_MS";
 
 /// La configuración efectiva del proceso.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
-    /// Puerto de escucha en `127.0.0.1`.
+    /// Dirección de escucha.
+    ///
+    /// Por defecto es loopback (`127.0.0.1`): el servicio no queda expuesto a
+    /// la red. Cambiarla deja el servidor sin autenticación ni cifrado
+    /// (RF-06.7, L-7).
+    pub bind: IpAddr,
+    /// Puerto de escucha.
     ///
     /// El puerto 0 pide un puerto efímero al sistema: solo lo usan los tests
     /// (RNF-03.2). La configuración que viene de la CLI o del entorno se valida
@@ -61,6 +76,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Config {
+            bind: DEFAULT_BIND,
             port: DEFAULT_PORT,
             shards: DEFAULT_SHARDS,
             sweep_interval_ms: DEFAULT_SWEEP_INTERVAL_MS,
@@ -71,6 +87,8 @@ impl Default for Config {
 /// Los valores que aparecieron en la línea de comandos.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CliArgs {
+    /// Dirección de escucha pedida por la CLI, si se dio.
+    pub bind: Option<IpAddr>,
     /// Puerto pedido por la CLI, si se dio.
     pub port: Option<u16>,
     /// Shards pedidos por la CLI, si se dieron.
@@ -85,6 +103,7 @@ impl CliArgs {
     /// Asigna un valor a un flag, en la forma `--flag=valor`.
     fn set(&mut self, flag: &str, valor: &str) -> Result<(), ConfigError> {
         match flag {
+            "--bind" => self.bind = Some(parse_bind(valor, flag)?),
             "-p" | "--port" => self.port = Some(parse_port(valor, flag)?),
             "-s" | "--shards" => self.shards = Some(parse_shards(valor, flag)?),
             "--sweep-interval-ms" => self.sweep_interval_ms = Some(parse_interval(valor, flag)?),
@@ -115,6 +134,14 @@ pub enum ConfigError {
     /// Valor fuera del rango admitido.
     #[error("valor fuera de rango para {flag}: {value}")]
     OutOfRange {
+        /// Flag o variable de entorno donde se leyó el valor.
+        flag: String,
+        /// Valor rechazado.
+        value: String,
+    },
+    /// Dirección de escucha inválida.
+    #[error("dirección inválida para {flag}: {value}")]
+    NotAnAddress {
         /// Flag o variable de entorno donde se leyó el valor.
         flag: String,
         /// Valor rechazado.
@@ -161,6 +188,12 @@ where
         }
         match arg.as_str() {
             "-h" | "--help" => cli.help = true,
+            "--bind" => {
+                let valor = args
+                    .next()
+                    .ok_or_else(|| ConfigError::MissingValue("--bind".to_string()))?;
+                cli.bind = Some(parse_bind(&valor, "--bind")?);
+            }
             "-p" | "--port" => {
                 let valor = args
                     .next()
@@ -192,6 +225,13 @@ where
 /// no el default. Los valores del entorno se validan igual que los de la CLI
 /// (RF-06.5), y la validación ocurre **antes** de abrir el listener.
 pub fn resolve_config(cli: &CliArgs, env: &dyn EnvSource) -> Result<Config, ConfigError> {
+    let bind = match cli.bind {
+        Some(direccion) => direccion,
+        None => match env.get(ENV_BIND) {
+            Some(valor) => parse_bind(&valor, ENV_BIND)?,
+            None => DEFAULT_BIND,
+        },
+    };
     let port = match cli.port {
         Some(puerto) => puerto,
         None => match env.get(ENV_PORT) {
@@ -214,6 +254,7 @@ pub fn resolve_config(cli: &CliArgs, env: &dyn EnvSource) -> Result<Config, Conf
         },
     };
     Ok(Config {
+        bind,
         port,
         shards,
         sweep_interval_ms,
@@ -272,4 +313,16 @@ fn parse_interval(valor: &str, origen: &str) -> Result<u64, ConfigError> {
         flag: origen.to_string(),
         value: valor.to_string(),
     })
+}
+
+/// Parsea la dirección de escucha: una IP literal (RF-06.7).
+///
+/// No se resuelve ningún nombre: solo direcciones IPv4 o IPv6 literales.
+fn parse_bind(valor: &str, origen: &str) -> Result<IpAddr, ConfigError> {
+    valor
+        .parse::<IpAddr>()
+        .map_err(|_| ConfigError::NotAnAddress {
+            flag: origen.to_string(),
+            value: valor.to_string(),
+        })
 }

@@ -4,6 +4,62 @@ Registro de los cambios de Ember. El formato sigue
 [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) y el versionado
 [semántico](https://semver.org/lang/es/).
 
+## 0.2.0 - 2026-12-20
+
+Segundo release de Ember. El crate pasa a publicarse en crates.io con el nombre
+**`ember-cache`** —el nombre `ember` ya estaba ocupado— y suma el primer lote de comandos
+de Redis que faltaban, un cliente de linea de comandos propio y la imagen oficial de Docker.
+
+Estado del release: 18 comandos, 240 tests, sin dependencias fuera de `bytes`, `thiserror`,
+`tokio` y `tokio-util`. El crate publica dos binarios: `ember` (el servidor) y
+`ember-cache-cli` (el cliente); la biblioteca conserva el nombre `ember`.
+
+### Added
+
+- **H11 — Instalación documentada, metadata del crate y CI** ([#15](https://github.com/cesarzambranod/ember/pull/15), `15b5461`):
+  sección `## Instalación` en el README (solo código fuente, sin inventar vías que no
+  existen), metadata de publicación en `Cargo.toml` (`readme`, `repository`,
+  `keywords`, `rust-version`) y un workflow de CI con fmt, clippy, tests, doc-tests,
+  documentación sin warnings y un smoke test que arranca el binario y le manda un `PING` por RESP.
+
+- **H12 — Dirección de escucha configurable con default loopback** ([#16](https://github.com/cesarzambranod/ember/pull/16), `fcfe9ef`):
+  `--bind` / `EMBER_BIND` (solo IPs literales) con default `127.0.0.1`,
+  `ConfigError::NotAnAddress` y la advertencia de que exponer el bind deja el servicio sin
+  `AUTH` ni cifrado.
+
+- **H13 — Imagen oficial de Docker y pipeline de publicación** ([#17](https://github.com/cesarzambranod/ember/pull/17), `d82fea3`):
+  `Dockerfile` multi-etapa (usuario sin privilegios, `EXPOSE 6379`) y un workflow que
+  publica en GHCR al taguear y en Docker Hub si existen los secretos, con smoke test del
+  contenedor.
+
+- **H14 — Comparativa con Redis 7.4, benchmark y tablero de pendientes** ([#18](https://github.com/cesarzambranod/ember/pull/18), `1b54464`):
+  `BENCHMARKS.md` versionado con la medición, el catálogo real de Redis 7.4.12 (250 comandos
+  + 129 subcomandos) y un tablero con las historias pendientes.
+
+- **H15 — Lote 1 de los comandos que faltaban** ([#19](https://github.com/cesarzambranod/ember/pull/19)): `SET` con `NX`, `XX` y `KEEPTTL`,
+  `PERSIST`, `TYPE`, `DBSIZE`, `FLUSHDB`, `INCRBY`, `DECRBY`, `MGET` y `MSET`,
+  con la semántica de Redis: respuestas byte a byte, `NX`/`XX` dejan la clave intacta si la
+  condición no se cumple y responden bulk nil en lugar de `+OK`, y `KEEPTTL`
+  conserva el vencimiento previo de la clave.
+- **`scripts/benchmark_crud.py`**: cliente RESP propio, sin dependencias, para medir el CRUD
+  secuencial contra Ember y contra Redis con los mismos parámetros.
+
+- **H30 — Cliente de linea de comandos `ember-cache-cli`** ([#20](https://github.com/cesarzambranod/ember/pull/20)): un binario que habla RESP
+  por TCP con los comandos que Ember soporta: una orden por invocacion, un REPL, el modo
+  `--pipe` (frames crudos) y el modo `--raw`. La salida es inline como la del
+  `redis-cli` y los codigos de salida son `0` (ok), `1` (error del servidor) y
+  `2` (error de uso). Sin dependencias nuevas: el cliente reutiliza el framing de
+  `protocol.rs`.
+
+### Changed
+
+- El paquete se publica como **`ember-cache`**: el nombre `ember` ya estaba tomado en
+  crates.io. La biblioteca sigue llamandose `ember` y los binarios son `ember` (servidor) y
+  `ember-cache-cli` (cliente), para no romper el `Dockerfile` ni los scripts que los invocan.
+
+- Un `SET` con argumentos de más responde `-ERR syntax error` en lugar de un error de
+  aridad, como en Redis (desviación #19).
+
 ## 0.1.0 - 2026-12-17
 
 Primer release del MVP: Ember, un motor de caché y base de datos clave-valor **en memoria**, al
