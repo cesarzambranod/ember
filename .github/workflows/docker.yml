@@ -1,0 +1,84 @@
+name: Docker
+
+on:
+  push:
+    branches: [main, develop]
+    tags: ['v*']
+  pull_request:
+    branches: [main, develop]
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  imagen:
+    runs-on: ubuntu-latest
+    env:
+      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+
+      # Publica en GitHub Container Registry con el token del workflow.
+      - name: login en ghcr.io
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: publicar en ghcr.io
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: |
+            ghcr.io/${{ github.repository }}:${{ github.ref_name }}
+            ghcr.io/${{ github.repository }}:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      # Docker Hub es opcional: se publica solo si hay credenciales.
+      - name: login en Docker Hub
+        if: ${{ startsWith(github.ref, 'refs/tags/') && env.DOCKERHUB_USERNAME != '' }}
+        uses: docker/login-action@v3
+        with:
+          username: ${{ env.DOCKERHUB_USERNAME }}
+          password: ${{ env.DOCKERHUB_TOKEN }}
+
+      - name: publicar en Docker Hub
+        if: ${{ startsWith(github.ref, 'refs/tags/') && env.DOCKERHUB_USERNAME != '' }}
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: |
+            ${{ env.DOCKERHUB_USERNAME }}/ember:${{ github.ref_name }}
+            ${{ env.DOCKERHUB_USERNAME }}/ember:latest
+          cache-from: type=gha
+
+  smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          tags: ember:smoke
+      - name: arrancar el contenedor y responder PING
+        run: |
+          docker run -d --name ember-smoke -p 16399:6379 ember:smoke
+          sleep 2
+          docker logs ember-smoke
+          exec 3<>/dev/tcp/127.0.0.1/16399
+          printf '*1\r\n$4\r\nPING\r\n' >&3
+          RESP=$(timeout 2 cat <&3 || true)
+          printf 'respuesta: %s\n' "$RESP"
+          echo "$RESP" | grep -q '+PONG'
+          docker rm -f ember-smoke
