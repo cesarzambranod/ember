@@ -11,6 +11,7 @@ con `tokio`.
 
 **Estado:** v0.2.0 publicado — 18 comandos, 240 tests. El crate esta en
 [crates.io](https://crates.io/crates/ember-cache) con el nombre `ember-cache`.
+En `develop`: iteración del keyspace (H16) — 21 comandos, 299 tests.
 
 **Comparativa con Redis:** [benchmarks y brecha de comandos](BENCHMARKS.md).
 
@@ -136,6 +137,9 @@ operador, y por eso el default no cambia.
 | `FLUSHDB` | `+OK` | Borra todas las claves. |
 | `MGET <clave> [<clave> ...]` | array | Un elemento por clave, en el orden pedido; `$-1` para las inexistentes. |
 | `MSET <clave> <valor> [<clave> <valor> ...]` | `+OK` | Escribe varias claves de una vez. |
+| `SCAN <cursor> [MATCH <patrón>] [COUNT <n>]` | array | Cursor (bulk string) y lote de claves; `COUNT` es una pista (10 por defecto). |
+| `KEYS <patrón>` | array | Todas las claves que casan con el patrón. O(keyspace). |
+| `RANDOMKEY` | bulk string o `$-1` | Una clave al azar del keyspace; bulk nil si está vacío. |
 
 `EX` y `PX` juntos son un error de sintaxis, y `NX` y `XX` también son excluyentes
 entre sí. Como en Redis, un `SET` con argumentos de más o con una opción sin valor responde
@@ -173,6 +177,44 @@ ember-cache-cli --port 6379 DEL clave        # 1
 ember-cache-cli --port 6379 TYPE clave       # string
 ```
 
+## Iteración del keyspace
+
+`SCAN` recorre el keyspace por lotes, con un cursor opaco: el servidor devuelve el cursor y el
+cliente lo reenvía hasta que vuelve a ser `0`.
+
+```sh
+ember-cache-cli --port 6379 SCAN 0 COUNT 10
+ember-cache-cli --port 6379 SCAN 0 MATCH 'usuario:*'
+ember-cache-cli --port 6379 KEYS 'usuario:*'
+ember-cache-cli --port 6379 RANDOMKEY
+```
+
+- `SCAN <cursor> [MATCH <patrón>] [COUNT <n>]` devuelve un array de dos elementos: el cursor y el
+  lote de claves. `COUNT` es una pista (10 por defecto) y `MATCH` filtra por patrón glob.
+- `KEYS <patrón>` devuelve **todas** las claves que casan: es O(keyspace) y no se recomienda en
+  producción. `SCAN` es la alternativa.
+- `RANDOMKEY` devuelve una clave al azar del keyspace, o bulk nil si el keyspace está vacío.
+
+El patrón es el glob de Redis: `*` (cualquier secuencia), `?` (un carácter), `[abc]`, `[^abc]`,
+`[a-z]` y `\` como escape. La comparación es byte a byte.
+
+La iteración es **débilmente consistente**, como en Redis: una clave agregada durante el
+recorrido puede no aparecer, y una clave presente durante todo el recorrido no se omite salvo
+que el keyspace cambie bajo ella. Las claves expiradas son invisibles y se purgan al
+recorrerlas.
+
+## Órdenes inline
+
+Además del array RESP, el servidor acepta una **orden inline**: una línea de texto plano
+terminada en `\r\n`, como la que manda el `redis-cli` en modo interactivo.
+
+```sh
+printf 'PING\r\n' | nc 127.0.0.1 6379
+```
+
+Un argumento puede ir entre comillas dobles —dentro, el blanco es literal— y `\` escapa
+el byte siguiente. Una línea en blanco se ignora: no produce respuesta. Una línea de más de
+64 KiB es un error de protocolo y cierra la conexión.
 ## Cliente de linea de comandos
 
 El paquete trae tambien el binario `ember-cache-cli`, un cliente propio para hablar con un
@@ -243,6 +285,8 @@ main.rs       config (CLI > env > defaults) · bind · apagado ordenado
   servicio a la red sin cifrado.
 - **L-9**: un cliente lento acota su propia conexión (buffer de salida), pero el socket no tiene
   timeout de lectura.
+- **L-11**: `SCAN` ordena las claves de cada shard en cada llamada: `O(m log m)` por shard.
+- **L-12**: `KEYS` es O(keyspace) y devuelve el keyspace entero: no se recomienda en producción.
 
 La lista completa, con severidad y plan para cada punto, está en el paquete de spec local:
 `specs/design.md` § 11. Ese directorio **no se versiona**: es documentación de trabajo del MVP.

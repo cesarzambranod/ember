@@ -19,11 +19,17 @@ use std::time::Duration;
 use bytes::Bytes;
 
 use crate::error::EmberError;
+use crate::pattern::Pattern;
 use crate::protocol::{
-    encode_bulk, encode_bulk_array, encode_bulk_nil, encode_error, encode_integer,
-    encode_simple_string,
+    encode_array, encode_bulk, encode_bulk_array, encode_bulk_nil, encode_bulk_strings,
+    encode_error, encode_integer, encode_simple_string,
 };
 use crate::store::{EmberStore, SetOptions, Ttl};
+
+/// Cantidad de claves que trae un lote de `SCAN` si no se pide otra.
+///
+/// Es el default de Redis: `COUNT` es una pista, no una garantia (RF-09.3).
+const DEFAULT_SCAN_COUNT: usize = 10;
 
 /// Un comando del protocolo, ya parseado y validado.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -124,6 +130,22 @@ pub enum Command {
         /// Pares clave-valor a escribir.
         pares: Vec<(Bytes, Bytes)>,
     },
+    /// `SCAN <cursor> [MATCH <patrón>] [COUNT <n>]`.
+    Scan {
+        /// Cursor de la iteración; es opaco para el cliente (RF-09.2).
+        cursor: u64,
+        /// Patrón opcional que filtra el lote (RF-09.4).
+        pattern: Option<Pattern>,
+        /// Cantidad máxima de claves del lote (RF-09.3).
+        count: usize,
+    },
+    /// `KEYS <patrón>`.
+    Keys {
+        /// Patrón que filtran las claves (RF-09.5).
+        pattern: Pattern,
+    },
+    /// `RANDOMKEY`.
+    RandomKey,
 }
 
 /// Parsea un comando a partir de los elementos del array RESP.
@@ -313,9 +335,86 @@ pub fn parse_command(args: &[Bytes]) -> Result<Command, EmberError> {
         return Ok(Command::MSet { pares });
     }
 
+    if nombre.eq_ignore_ascii_case("SCAN") {
+        return parse_scan(argumentos);
+    }
+
+    if nombre.eq_ignore_ascii_case("KEYS") {
+        return match argumentos.len() {
+            1 => Ok(Command::Keys {
+                pattern: Pattern::new(&argumentos[0]),
+            }),
+            _ => Err(EmberError::WrongArity { command: "KEYS" }),
+        };
+    }
+
+    if nombre.eq_ignore_ascii_case("RANDOMKEY") {
+        return match argumentos.len() {
+            0 => Ok(Command::RandomKey),
+            _ => Err(EmberError::WrongArity {
+                command: "RANDOMKEY",
+            }),
+        };
+    }
+
     Err(EmberError::UnknownCommand {
         command: nombre.to_string(),
     })
+}
+
+/// Parsea `SCAN <cursor> [MATCH <patrón>] [COUNT <n>]`.
+///
+/// `MATCH` y `COUNT` pueden venir en cualquier orden, pero cada uno una sola
+/// vez. Un cursor que no es un entero decimal es un error de Redis
+/// (`invalid cursor`) y un `COUNT` no positivo también (`COUNT must be > 0`)
+/// (RF-09.3, RF-09.11).
+fn parse_scan(argumentos: &[Bytes]) -> Result<Command, EmberError> {
+    let Some(cursor) = argumentos.first() else {
+        return Err(EmberError::WrongArity { command: "SCAN" });
+    };
+    let cursor = parse_cursor(cursor)?;
+
+    let mut patron: Option<Pattern> = None;
+    let mut count: Option<usize> = None;
+    let mut indice = 1;
+    while indice < argumentos.len() {
+        if argumentos[indice].eq_ignore_ascii_case(b"MATCH") {
+            let valor = argumentos.get(indice + 1).ok_or(EmberError::Syntax)?;
+            patron = Some(Pattern::new(valor));
+            indice += 2;
+        } else if argumentos[indice].eq_ignore_ascii_case(b"COUNT") {
+            let valor = argumentos.get(indice + 1).ok_or(EmberError::Syntax)?;
+            count = Some(parse_count_scan(valor)?);
+            indice += 2;
+        } else {
+            return Err(EmberError::Syntax);
+        }
+    }
+
+    Ok(Command::Scan {
+        cursor,
+        pattern: patron,
+        count: count.unwrap_or(DEFAULT_SCAN_COUNT),
+    })
+}
+
+/// Parsea el cursor de `SCAN`, que es un entero decimal.
+fn parse_cursor(valor: &[u8]) -> Result<u64, EmberError> {
+    let texto = std::str::from_utf8(valor).map_err(|_| EmberError::InvalidCursor)?;
+    texto.parse::<u64>().map_err(|_| EmberError::InvalidCursor)
+}
+
+/// Parsea el `COUNT` de `SCAN`.
+///
+/// Un valor no numérico es un error de sintaxis y uno no positivo es el
+/// `COUNT must be > 0` de Redis (RF-09.3).
+fn parse_count_scan(valor: &[u8]) -> Result<usize, EmberError> {
+    let texto = std::str::from_utf8(valor).map_err(|_| EmberError::Syntax)?;
+    let numero = texto.parse::<i64>().map_err(|_| EmberError::Syntax)?;
+    if numero <= 0 {
+        return Err(EmberError::InvalidCount);
+    }
+    Ok(usize::try_from(numero).unwrap_or(usize::MAX))
 }
 
 /// Parsea `SET <clave> <valor> [EX <segundos> | PX <milisegundos>]`.
@@ -482,6 +581,23 @@ pub fn execute_command(cmd: &Command, store: &EmberStore) -> Result<Bytes, Ember
             store.set_many(pares);
             encode_simple_string("OK")
         }
+        Command::Scan {
+            cursor,
+            pattern,
+            count,
+        } => {
+            let (claves, siguiente) = store.scan(*cursor, *count, pattern.as_ref());
+            let cursor_texto = siguiente.to_string();
+            encode_array(&[
+                encode_bulk(cursor_texto.as_bytes()),
+                encode_bulk_strings(&claves),
+            ])
+        }
+        Command::Keys { pattern } => encode_bulk_strings(&store.keys(Some(pattern))),
+        Command::RandomKey => match store.random_key() {
+            Some(clave) => encode_bulk(&clave),
+            None => encode_bulk_nil(),
+        },
     };
     Ok(respuesta)
 }
@@ -1280,5 +1396,161 @@ mod tests {
             parse_command(&args(&["MGET"])),
             Err(EmberError::WrongArity { command: "MGET" })
         ));
+    }
+
+    // ------------------------------------------------- iteración del keyspace
+
+    #[test]
+    fn parsea_scan_con_cursor_y_opciones() {
+        let parsed = parse_command(&args(&["SCAN", "0", "MATCH", "a:*", "COUNT", "5"]));
+        assert!(matches!(
+            parsed,
+            Ok(Command::Scan {
+                cursor: 0,
+                count: 5,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn scan_sin_opciones_usa_el_count_por_defecto() {
+        let parsed = parse_command(&args(&["SCAN", "0"]));
+        assert!(matches!(
+            parsed,
+            Ok(Command::Scan {
+                cursor: 0,
+                count: 10,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn scan_acepta_las_opciones_en_cualquier_orden() {
+        let parsed = parse_command(&args(&["scan", "42", "count", "3", "match", "x*"]));
+        assert!(matches!(
+            parsed,
+            Ok(Command::Scan {
+                cursor: 42,
+                count: 3,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn scan_sin_cursor_produce_error_de_arity() {
+        assert!(matches!(
+            parse_command(&args(&["SCAN"])),
+            Err(EmberError::WrongArity { command: "SCAN" })
+        ));
+    }
+
+    #[test]
+    fn scan_con_un_cursor_invalido_produce_el_error_de_redis() {
+        assert!(matches!(
+            parse_command(&args(&["SCAN", "abc"])),
+            Err(EmberError::InvalidCursor)
+        ));
+    }
+
+    #[test]
+    fn scan_con_count_no_positivo_produce_el_error_de_redis() {
+        assert!(matches!(
+            parse_command(&args(&["SCAN", "0", "COUNT", "0"])),
+            Err(EmberError::InvalidCount)
+        ));
+        assert!(matches!(
+            parse_command(&args(&["SCAN", "0", "COUNT", "-3"])),
+            Err(EmberError::InvalidCount)
+        ));
+    }
+
+    #[test]
+    fn scan_con_count_no_numerico_produce_error_de_sintaxis() {
+        assert!(matches!(
+            parse_command(&args(&["SCAN", "0", "COUNT", "x"])),
+            Err(EmberError::Syntax)
+        ));
+    }
+
+    #[test]
+    fn scan_con_una_opcion_desconocida_produce_error_de_sintaxis() {
+        assert!(matches!(
+            parse_command(&args(&["SCAN", "0", "LIMIT", "3"])),
+            Err(EmberError::Syntax)
+        ));
+    }
+
+    #[test]
+    fn scan_con_una_opcion_sin_valor_produce_error_de_sintaxis() {
+        assert!(matches!(
+            parse_command(&args(&["SCAN", "0", "MATCH"])),
+            Err(EmberError::Syntax)
+        ));
+    }
+
+    #[test]
+    fn keys_exige_un_patron() {
+        assert!(matches!(
+            parse_command(&args(&["KEYS"])),
+            Err(EmberError::WrongArity { command: "KEYS" })
+        ));
+    }
+
+    #[test]
+    fn randomkey_no_acepta_argumentos() {
+        assert!(matches!(
+            parse_command(&args(&["RANDOMKEY", "x"])),
+            Err(EmberError::WrongArity {
+                command: "RANDOMKEY"
+            })
+        ));
+    }
+
+    #[test]
+    fn scan_responde_el_cursor_y_el_lote_de_claves() {
+        let store = EmberStore::with_clock(1, Arc::new(ManualClock::new()));
+        store.set(Bytes::from_static(b"a"), Bytes::from_static(b"v"), None);
+        store.set(Bytes::from_static(b"b"), Bytes::from_static(b"v"), None);
+        assert_eq!(
+            frame(&["SCAN", "0"], &store),
+            esperado("*2~$1~0~*2~$1~a~$1~b~")
+        );
+    }
+
+    #[test]
+    fn keys_responde_un_array_de_claves() {
+        let store = EmberStore::with_clock(1, Arc::new(ManualClock::new()));
+        store.set(Bytes::from_static(b"a:1"), Bytes::from_static(b"v"), None);
+        store.set(Bytes::from_static(b"a:2"), Bytes::from_static(b"v"), None);
+        store.set(Bytes::from_static(b"b:1"), Bytes::from_static(b"v"), None);
+        assert_eq!(
+            frame(&["KEYS", "a:*"], &store),
+            esperado("*2~$3~a:1~$3~a:2~")
+        );
+    }
+
+    #[test]
+    fn randomkey_responde_un_bulk_nil_si_el_keyspace_esta_vacio() {
+        let (_clock, store) = store();
+        assert_eq!(frame(&["RANDOMKEY"], &store), esperado("$-1~"));
+    }
+
+    #[test]
+    fn randomkey_responde_un_bulk_con_la_clave() {
+        let store = EmberStore::with_clock(1, Arc::new(ManualClock::new()));
+        store.set(Bytes::from_static(b"k"), Bytes::from_static(b"v"), None);
+        assert_eq!(frame(&["RANDOMKEY"], &store), esperado("$1~k~"));
+    }
+
+    #[test]
+    fn el_cursor_invalido_se_responde_con_el_error_de_redis() {
+        let (_clock, store) = store();
+        assert_eq!(
+            frame(&["SCAN", "abc"], &store),
+            esperado("-ERR invalid cursor~")
+        );
     }
 }

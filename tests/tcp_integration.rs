@@ -261,8 +261,9 @@ async fn un_error_de_protocolo_cierra_la_conexion() {
     let (direccion, token) = servidor().await;
     let mut cliente = Cliente::conectar(direccion).await;
 
-    // Un comando inline no es un array RESP (RF-01.4).
-    let respuesta = cliente.enviar(b"+PING\r\n").await;
+    // Un array RESP malformado sigue siendo un error de protocolo: el
+    // prefijo desconocido ya no lo es, porque es una orden inline (RF-01.4).
+    let respuesta = cliente.enviar(b"*1\r\n$abc\r\n").await;
     assert!(
         respuesta.starts_with(b"-ERR protocol error:"),
         "respuesta inesperada: {respuesta:?}"
@@ -336,6 +337,189 @@ async fn los_comandos_del_lote_uno_funcionan_sobre_tcp() {
     // FLUSHDB las borra.
     assert_eq!(cliente.ejecutar(&["FLUSHDB"]).await, respuesta("+OK~"));
     assert_eq!(cliente.ejecutar(&["DBSIZE"]).await, respuesta(":0~"));
+
+    token.cancel();
+}
+
+// --------------------------------------------- T12.7 iteración del keyspace
+
+/// Lee una cabecera numérica de un frame RESP (`$3` o `*2`).
+///
+/// Devuelve el número y la posición justo después del CRLF.
+fn leer_cabecera(frame: &[u8], prefijo: usize) -> (i64, usize) {
+    let mut pos = prefijo + 1;
+    while frame[pos] != b'\r' {
+        pos += 1;
+    }
+    let numero = std::str::from_utf8(&frame[prefijo + 1..pos])
+        .expect("cabecera no numerica")
+        .parse()
+        .expect("cabecera no numerica");
+    (numero, pos + 2)
+}
+
+/// Interpreta un array RESP de bulk strings.
+fn array_de_bulk(frame: &[u8]) -> Vec<String> {
+    let mut pos = 0usize;
+    assert_eq!(frame[pos], b'*');
+    let (cuantos, fin) = leer_cabecera(frame, 0);
+    pos = fin;
+    let mut elementos = Vec::new();
+    for _ in 0..cuantos {
+        assert_eq!(frame[pos], b'$');
+        let (largo, fin) = leer_cabecera(frame, pos);
+        let largo = usize::try_from(largo).expect("largo negativo");
+        elementos.push(String::from_utf8_lossy(&frame[fin..fin + largo]).into_owned());
+        pos = fin + largo + 2;
+    }
+    elementos
+}
+
+/// Interpreta la respuesta de `SCAN`: el cursor y las claves del lote.
+fn respuesta_scan(frame: &[u8]) -> (String, Vec<String>) {
+    let mut pos = 0usize;
+    assert_eq!(frame[pos], b'*');
+    let (elementos, fin) = leer_cabecera(frame, 0);
+    assert_eq!(elementos, 2);
+    pos = fin;
+
+    assert_eq!(frame[pos], b'$');
+    let (largo, fin) = leer_cabecera(frame, pos);
+    let largo = usize::try_from(largo).expect("largo negativo");
+    let cursor = String::from_utf8_lossy(&frame[fin..fin + largo]).into_owned();
+    pos = fin + largo + 2;
+
+    assert_eq!(frame[pos], b'*');
+    let (cuantos, fin) = leer_cabecera(frame, pos);
+    pos = fin;
+    let mut claves = Vec::new();
+    for _ in 0..cuantos {
+        assert_eq!(frame[pos], b'$');
+        let (largo, fin) = leer_cabecera(frame, pos);
+        let largo = usize::try_from(largo).expect("largo negativo");
+        claves.push(String::from_utf8_lossy(&frame[fin..fin + largo]).into_owned());
+        pos = fin + largo + 2;
+    }
+    (cursor, claves)
+}
+
+#[tokio::test]
+async fn la_iteracion_con_scan_cubre_el_keyspace() {
+    let (direccion, token) = servidor().await;
+    let mut cliente = Cliente::conectar(direccion).await;
+
+    for indice in 0..12 {
+        let clave = format!("clave{indice:02}");
+        cliente.ejecutar(&["SET", &clave, "v"]).await;
+    }
+
+    let mut vistas: Vec<String> = Vec::new();
+    let mut cursor = String::from("0");
+    for _ in 0..20 {
+        let frame = cliente.ejecutar(&["SCAN", &cursor, "COUNT", "5"]).await;
+        let (siguiente, lote) = respuesta_scan(&frame);
+        vistas.extend(lote);
+        cursor = siguiente;
+        if cursor == "0" {
+            break;
+        }
+    }
+
+    assert_eq!(cursor, "0", "la iteración tiene que terminar");
+    vistas.sort();
+    vistas.dedup();
+    assert_eq!(vistas.len(), 12);
+
+    token.cancel();
+}
+
+#[tokio::test]
+async fn scan_con_patron_filtra_el_lote() {
+    let (direccion, token) = servidor().await;
+    let mut cliente = Cliente::conectar(direccion).await;
+    cliente.ejecutar(&["SET", "a:1", "v"]).await;
+    cliente.ejecutar(&["SET", "a:2", "v"]).await;
+    cliente.ejecutar(&["SET", "b:1", "v"]).await;
+
+    let frame = cliente.ejecutar(&["SCAN", "0", "MATCH", "a:*"]).await;
+    let (cursor, claves) = respuesta_scan(&frame);
+    assert_eq!(cursor, "0");
+    let mut claves = claves;
+    claves.sort();
+    assert_eq!(claves, vec!["a:1", "a:2"]);
+
+    token.cancel();
+}
+
+#[tokio::test]
+async fn keys_devuelve_las_claves_que_casan() {
+    let (direccion, token) = servidor().await;
+    let mut cliente = Cliente::conectar(direccion).await;
+    cliente.ejecutar(&["SET", "a:1", "v"]).await;
+    cliente.ejecutar(&["SET", "a:2", "v"]).await;
+    cliente.ejecutar(&["SET", "b:1", "v"]).await;
+
+    let frame = cliente.ejecutar(&["KEYS", "a:*"]).await;
+    assert_eq!(array_de_bulk(&frame), vec!["a:1", "a:2"]);
+
+    token.cancel();
+}
+
+#[tokio::test]
+async fn randomkey_devuelve_una_clave_del_keyspace() {
+    let (direccion, token) = servidor().await;
+    let mut cliente = Cliente::conectar(direccion).await;
+
+    // Sin claves, la respuesta es bulk nil.
+    assert_eq!(cliente.ejecutar(&["RANDOMKEY"]).await, respuesta("$-1~"));
+
+    cliente.ejecutar(&["SET", "k", "v"]).await;
+    assert_eq!(cliente.ejecutar(&["RANDOMKEY"]).await, respuesta("$1~k~"));
+
+    token.cancel();
+}
+
+#[tokio::test]
+async fn el_cursor_invalido_se_responde_con_el_error_de_redis() {
+    let (direccion, token) = servidor().await;
+    let mut cliente = Cliente::conectar(direccion).await;
+
+    assert_eq!(
+        cliente.ejecutar(&["SCAN", "abc"]).await,
+        respuesta("-ERR invalid cursor~")
+    );
+
+    token.cancel();
+}
+
+#[tokio::test]
+async fn una_orden_inline_se_atiende_como_un_array_resp() {
+    let (direccion, token) = servidor().await;
+    let mut cliente = Cliente::conectar(direccion).await;
+
+    // Una linea de texto plano es una orden: la respuesta es la misma.
+    assert_eq!(cliente.enviar(b"PING\r\n").await, respuesta("+PONG~"));
+
+    // Con argumentos y con el terminador de linea sin CR.
+    assert_eq!(
+        cliente.enviar(b"SET clave valor\n").await,
+        respuesta("+OK~")
+    );
+    assert_eq!(
+        cliente.ejecutar(&["GET", "clave"]).await,
+        respuesta("$5~valor~")
+    );
+
+    token.cancel();
+}
+
+#[tokio::test]
+async fn una_linea_inline_en_blanco_se_ignora() {
+    let (direccion, token) = servidor().await;
+    let mut cliente = Cliente::conectar(direccion).await;
+
+    // La linea en blanco no produce respuesta: la unica que llega es la del PING.
+    assert_eq!(cliente.enviar(b"\r\nPING\r\n").await, respuesta("+PONG~"));
 
     token.cancel();
 }
