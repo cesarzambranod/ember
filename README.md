@@ -9,9 +9,9 @@ con `tokio`.
 - **Contadores**: `INCR`/`DECR` atómicos, sin Lost Update.
 - **Ciclo de vida**: apagado ordenado con `Ctrl+C` o `SIGTERM`.
 
-**Estado:** v0.2.0 publicado — 18 comandos, 240 tests. El crate esta en
+**Estado:** v0.3.0 publicado — 50 comandos, 404 tests. El crate esta en
 [crates.io](https://crates.io/crates/ember-cache) con el nombre `ember-cache`.
-En `develop`: la familia hash (H18) — 50 comandos, 404 tests.
+En `develop`: a la altura del release — H16, H17 y H18 ya estan publicadas.
 
 **Comparativa con Redis:** [benchmarks y brecha de comandos](BENCHMARKS.md).
 

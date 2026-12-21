@@ -1,6 +1,6 @@
 [package]
 name = "ember-cache"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "Redis-inspired, shard-partitioned in-memory engine in Rust (tokio) with RESP framing, TTL expiration and atomic counters."
 license = "MIT"
