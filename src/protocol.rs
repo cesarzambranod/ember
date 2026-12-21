@@ -153,14 +153,18 @@ pub fn encode_error_con_codigo(codigo: &str, mensaje: &str) -> Bytes {
 /// - `Ok(Some(args))`: el frame estaba completo; se consumieron
 ///   exactamente sus bytes y el resto del buffer queda intacto.
 /// - `Err`: el frame está malformado (RF-01.4, RF-01.5, RF-01.11).
+///
+/// Es el atajo que reserva un vector por llamada. El camino de la conexion
+/// usa `Parser`, que reutiliza el vector entre comandos (RF-06.19).
 pub fn try_parse_array_of_bulk_strings(
     buf: &mut BytesMut,
 ) -> Result<Option<Vec<Bytes>>, EmberError> {
-    match scan_array(buf)? {
+    let mut elementos: Vec<(usize, usize)> = Vec::new();
+    match scan_array(buf, &mut elementos)? {
         None => Ok(None),
-        Some(Frame { consumed, elements }) => {
+        Some(consumed) => {
             let frame = buf.split_to(consumed).freeze();
-            let args = elements
+            let args = elementos
                 .into_iter()
                 .map(|(start, len)| frame.slice(start..start + len))
                 .collect();
@@ -172,95 +176,185 @@ pub fn try_parse_array_of_bulk_strings(
 /// El resultado de intentar leer un comando del buffer de entrada.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ComandoLeido {
-    /// Una orden completa: los argumentos, con el nombre del comando primero.
-    Orden(Vec<Bytes>),
+    /// Una orden completa: sus argumentos quedan en el parser (RF-06.19).
+    Orden,
     /// Una linea inline en blanco: se ignora y no se responde (RF-01.15).
     Ignorar,
 }
 
-/// Intenta leer un comando del buffer: un array RESP o una orden inline.
+/// Parser de comandos con buffers reutilizados por conexion.
 ///
-/// El prefijo decide: `*` es un array RESP y cualquier otro byte es una orden
-/// inline (RF-01.4, RF-01.13). Un frame incompleto no consume nada.
-pub fn try_parse_command(buf: &mut BytesMut) -> Result<Option<ComandoLeido>, EmberError> {
-    match buf.first() {
-        None => Ok(None),
-        Some(b'*') => Ok(try_parse_array_of_bulk_strings(buf)?.map(ComandoLeido::Orden)),
-        Some(_) => try_parse_inline(buf),
-    }
+/// La conexion crea uno y lo reutiliza para todas sus ordenes: en el estado
+/// estable, un comando no reserva memoria para sus argumentos (RF-06.19,
+/// D-21).
+///
+/// Los argumentos del ultimo comando quedan en `args()`: valen hasta el
+/// siguiente `try_parse`.
+#[derive(Debug, Default)]
+pub struct Parser {
+    /// Los argumentos del ultimo comando parseado.
+    args: Vec<Bytes>,
+    /// Los offsets de los elementos del frame que se esta escaneando.
+    elementos: Vec<(usize, usize)>,
+    /// Los tokens de la linea inline que se esta parseando.
+    tokens: Vec<Token>,
+    /// Los bytes sin escapar de un argumento inline.
+    scratch: Vec<u8>,
 }
 
-/// Intenta leer una orden inline del buffer.
-///
-/// La linea termina en `\n`; el `\r` anterior, si esta, es parte del
-/// terminador (RF-01.13). Una linea sin terminador todavia no consume nada
-/// (RF-01.17).
-fn try_parse_inline(buf: &mut BytesMut) -> Result<Option<ComandoLeido>, EmberError> {
-    let Some(fin) = buf.iter().position(|&byte| byte == b'\n') else {
-        if buf.len() > MAX_INLINE_LEN {
+impl Parser {
+    /// Un parser nuevo, sin buffers reservados.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Intenta leer un comando del buffer: un array RESP o una orden inline.
+    ///
+    /// El prefijo decide: `*` es un array RESP y cualquier otro byte es una
+    /// orden inline (RF-01.4, RF-01.13). Un frame incompleto no consume nada.
+    /// Los argumentos del comando quedan en `args()` (RF-06.19).
+    pub fn try_parse(&mut self, buf: &mut BytesMut) -> Result<Option<ComandoLeido>, EmberError> {
+        self.args.clear();
+        match buf.first() {
+            None => Ok(None),
+            Some(b'*') => self.try_parse_array(buf),
+            Some(_) => self.try_parse_inline(buf),
+        }
+    }
+
+    /// Los argumentos del ultimo comando parseado.
+    pub fn args(&self) -> &[Bytes] {
+        &self.args
+    }
+
+    /// La capacidad del vector de argumentos.
+    ///
+    /// Permite observar que el vector se reutiliza: su capacidad no vuelve a
+    /// cero entre comandos (RF-06.19).
+    pub fn capacidad_de_argumentos(&self) -> usize {
+        self.args.capacity()
+    }
+
+    /// Intenta leer un array RESP de bulk strings.
+    ///
+    /// Los argumentos son rebanadas del frame ya congelado: no se copian
+    /// (RF-06.19).
+    fn try_parse_array(&mut self, buf: &mut BytesMut) -> Result<Option<ComandoLeido>, EmberError> {
+        let Some(consumed) = scan_array(buf, &mut self.elementos)? else {
+            return Ok(None);
+        };
+        let frame = buf.split_to(consumed).freeze();
+        for &(start, len) in &self.elementos {
+            self.args.push(frame.slice(start..start + len));
+        }
+        Ok(Some(ComandoLeido::Orden))
+    }
+
+    /// Intenta leer una orden inline del buffer.
+    ///
+    /// La linea termina en `\n`; el `\r` anterior, si esta, es parte del
+    /// terminador (RF-01.13). Una linea sin terminador todavia no consume nada
+    /// (RF-01.17).
+    fn try_parse_inline(&mut self, buf: &mut BytesMut) -> Result<Option<ComandoLeido>, EmberError> {
+        let Some(fin) = buf.iter().position(|&byte| byte == b'\n') else {
+            if buf.len() > MAX_INLINE_LEN {
+                return Err(EmberError::Protocol(
+                    "orden inline demasiado larga".to_string(),
+                ));
+            }
+            return Ok(None);
+        };
+        if fin > MAX_INLINE_LEN {
             return Err(EmberError::Protocol(
                 "orden inline demasiado larga".to_string(),
             ));
         }
-        return Ok(None);
-    };
-    if fin > MAX_INLINE_LEN {
-        return Err(EmberError::Protocol(
-            "orden inline demasiado larga".to_string(),
-        ));
-    }
 
-    // La linea va del inicio del buffer hasta el salto de linea.
-    let mut linea = buf.split_to(fin + 1);
-    linea.truncate(fin);
-    if linea.last() == Some(&b'\r') {
-        linea.truncate(fin - 1);
-    }
+        // La linea va del inicio del buffer hasta el salto de linea.
+        let linea = buf.split_to(fin + 1).freeze();
+        let fin_contenido = if fin > 0 && linea[fin - 1] == b'\r' {
+            fin - 1
+        } else {
+            fin
+        };
 
-    let argumentos = partir_linea(&linea)?;
-    if argumentos.is_empty() {
-        // Una linea en blanco se ignora: no hay respuesta (RF-01.15).
-        return Ok(Some(ComandoLeido::Ignorar));
+        partir_linea(
+            &linea,
+            fin_contenido,
+            &mut self.tokens,
+            &mut self.args,
+            &mut self.scratch,
+        )?;
+        if self.args.is_empty() {
+            // Una linea en blanco se ignora: no hay respuesta (RF-01.15).
+            return Ok(Some(ComandoLeido::Ignorar));
+        }
+        Ok(Some(ComandoLeido::Orden))
     }
-    Ok(Some(ComandoLeido::Orden(argumentos)))
+}
+
+/// Un token de una linea inline: donde empieza, donde termina y si hay que
+/// transformarlo.
+#[derive(Debug, Clone, Copy)]
+struct Token {
+    /// El inicio del token en la linea.
+    inicio: usize,
+    /// El fin del token en la linea (excluido).
+    fin: usize,
+    /// Si el token trae comillas o escapes: hay que copiarlo.
+    transformar: bool,
 }
 
 /// Parte una linea inline en sus argumentos.
 ///
 /// Separa por blancos, admite argumentos entre comillas dobles y trata `\\` como
 /// escape del byte siguiente (RF-01.14).
-fn partir_linea(linea: &[u8]) -> Result<Vec<Bytes>, EmberError> {
-    let mut argumentos: Vec<Bytes> = Vec::new();
-    let mut actual: Vec<u8> = Vec::new();
+///
+/// Un token sin comillas ni escapes es una rebanada de la linea: no reserva
+/// memoria. Solo los tokens transformados se copian (RF-06.19).
+fn partir_linea(
+    linea: &Bytes,
+    fin_contenido: usize,
+    tokens: &mut Vec<Token>,
+    args: &mut Vec<Bytes>,
+    scratch: &mut Vec<u8>,
+) -> Result<(), EmberError> {
+    tokens.clear();
+    let bytes = &linea[..fin_contenido];
     let mut en_cadena = false;
-    let mut hay_token = false;
-    let mut indice = 0usize;
+    let mut transformar = false;
+    let mut inicio: Option<usize> = None;
 
-    while indice < linea.len() {
-        let byte = linea[indice];
-        if byte == b'\\' && indice + 1 < linea.len() {
-            actual.push(linea[indice + 1]);
-            hay_token = true;
+    let mut indice = 0usize;
+    while indice < bytes.len() {
+        let byte = bytes[indice];
+        if byte == b'\\' && indice + 1 < bytes.len() {
+            // Escape: el byte siguiente es literal y no separa argumentos.
+            inicio.get_or_insert(indice);
+            transformar = true;
             indice += 2;
             continue;
         }
         if byte == b'"' {
             en_cadena = !en_cadena;
-            hay_token = true;
+            inicio.get_or_insert(indice);
+            transformar = true;
             indice += 1;
             continue;
         }
         if !en_cadena && (byte == b' ' || byte == b'\t') {
-            if hay_token {
-                argumentos.push(Bytes::copy_from_slice(&actual));
-                actual.clear();
-                hay_token = false;
+            if let Some(comienzo) = inicio.take() {
+                tokens.push(Token {
+                    inicio: comienzo,
+                    fin: indice,
+                    transformar,
+                });
             }
+            transformar = false;
             indice += 1;
             continue;
         }
-        actual.push(byte);
-        hay_token = true;
+        inicio.get_or_insert(indice);
         indice += 1;
     }
 
@@ -269,24 +363,54 @@ fn partir_linea(linea: &[u8]) -> Result<Vec<Bytes>, EmberError> {
             "comillas sin cerrar en la orden inline".to_string(),
         ));
     }
-    if hay_token {
-        argumentos.push(Bytes::copy_from_slice(&actual));
+    if let Some(comienzo) = inicio {
+        tokens.push(Token {
+            inicio: comienzo,
+            fin: bytes.len(),
+            transformar,
+        });
     }
-    Ok(argumentos)
-}
-/// Frame completo, todavía sin consumir del buffer.
-struct Frame {
-    /// Cantidad de bytes que ocupa el frame.
-    consumed: usize,
-    /// Posición de inicio y largo del payload de cada elemento.
-    elements: Vec<(usize, usize)>,
+
+    for token in tokens.iter() {
+        if token.transformar {
+            desescapar(&bytes[token.inicio..token.fin], scratch);
+            args.push(Bytes::copy_from_slice(scratch));
+        } else {
+            args.push(linea.slice(token.inicio..token.fin));
+        }
+    }
+    Ok(())
 }
 
+/// Copia un token inline en su forma sin escapar.
+///
+/// Las comillas se quitan y `\\` deja literal el byte siguiente (RF-01.14).
+fn desescapar(bytes: &[u8], destino: &mut Vec<u8>) {
+    destino.clear();
+    let mut indice = 0usize;
+    while indice < bytes.len() {
+        let byte = bytes[indice];
+        if byte == b'\\' && indice + 1 < bytes.len() {
+            destino.push(bytes[indice + 1]);
+            indice += 2;
+            continue;
+        }
+        if byte != b'"' {
+            destino.push(byte);
+        }
+        indice += 1;
+    }
+}
 /// Escanea el frame al principio de `buf` sin modificarlo.
 ///
 /// Devuelve `None` si falta parte del frame, para que el llamador pueda
-/// seguir acumulando bytes.
-fn scan_array(buf: &[u8]) -> Result<Option<Frame>, EmberError> {
+/// seguir acumulando bytes. Los offsets de los elementos quedan en
+/// `elementos`, que el llamador reutiliza entre comandos (RF-06.19).
+fn scan_array(
+    buf: &[u8],
+    elementos: &mut Vec<(usize, usize)>,
+) -> Result<Option<usize>, EmberError> {
+    elementos.clear();
     if buf.is_empty() {
         return Ok(None);
     }
@@ -316,7 +440,6 @@ fn scan_array(buf: &[u8]) -> Result<Option<Frame>, EmberError> {
 
     let count = parse_count(&buf[1..header_end])?;
     let mut pos = header_end + 2;
-    let mut elements: Vec<(usize, usize)> = Vec::new();
 
     for index in 0..count {
         if pos >= buf.len() {
@@ -366,14 +489,11 @@ fn scan_array(buf: &[u8]) -> Result<Option<Frame>, EmberError> {
             ));
         }
 
-        elements.push((data_start, len as usize));
+        elementos.push((data_start, len as usize));
         pos = data_end + 2;
     }
 
-    Ok(Some(Frame {
-        consumed: pos,
-        elements,
-    }))
+    Ok(Some(pos))
 }
 
 /// Busca el inicio del `\r\n` a partir de `from`.
@@ -1024,19 +1144,27 @@ mod tests {
 
     // ------------------------------------------------------- comandos inline
 
-    /// Parsea un comando con el dispatcher y devuelve el resultado con el resto.
-    fn parse_comando(data: &[u8]) -> (Result<Option<ComandoLeido>, EmberError>, BytesMut) {
+    /// Parsea un comando con el parser y devuelve el resultado con los
+    /// argumentos y el resto del buffer.
+    fn parse_comando(
+        data: &[u8],
+    ) -> (
+        Result<Option<ComandoLeido>, EmberError>,
+        Vec<Vec<u8>>,
+        BytesMut,
+    ) {
         let mut buf = BytesMut::from(data);
-        let outcome = try_parse_command(&mut buf);
-        (outcome, buf)
+        let mut parser = Parser::new();
+        let outcome = parser.try_parse(&mut buf);
+        let args = parser.args().iter().map(|arg| arg.to_vec()).collect();
+        (outcome, args, buf)
     }
 
     /// Los argumentos de una orden inline parseada.
     fn argumentos_inline(data: &[u8]) -> Option<Vec<Vec<u8>>> {
-        match parse_comando(data).0 {
-            Ok(Some(ComandoLeido::Orden(args))) => {
-                Some(args.iter().map(|arg| arg.to_vec()).collect())
-            }
+        let (outcome, args, _) = parse_comando(data);
+        match outcome {
+            Ok(Some(ComandoLeido::Orden)) => Some(args),
             _ => None,
         }
     }
@@ -1056,14 +1184,14 @@ mod tests {
 
     #[test]
     fn una_orden_inline_incompleta_no_consume_nada() {
-        let (outcome, buf) = parse_comando(b"PING");
+        let (outcome, _, buf) = parse_comando(b"PING");
         assert!(matches!(outcome, Ok(None)));
         assert_eq!(buf.as_ref(), b"PING");
     }
 
     #[test]
     fn una_linea_inline_en_blanco_se_ignora() {
-        let (outcome, buf) = parse_comando(b"\r\n");
+        let (outcome, _, buf) = parse_comando(b"\r\n");
         assert!(matches!(outcome, Ok(Some(ComandoLeido::Ignorar))));
         assert!(buf.is_empty());
     }
@@ -1094,26 +1222,89 @@ mod tests {
 
     #[test]
     fn unas_comillas_sin_cerrar_son_un_error_de_protocolo() {
-        let (outcome, _) = parse_comando(b"SET \"clave\r\n");
+        let (outcome, _, _) = parse_comando(b"SET \"clave\r\n");
         assert!(matches!(outcome, Err(EmberError::Protocol(_))));
     }
 
     #[test]
     fn una_orden_inline_demasiado_larga_es_un_error_de_protocolo() {
         let mut buf = BytesMut::from(&vec![b'x'; MAX_INLINE_LEN + 2][..]);
+        let mut parser = Parser::new();
         assert!(matches!(
-            try_parse_command(&mut buf),
+            parser.try_parse(&mut buf),
             Err(EmberError::Protocol(_))
         ));
     }
 
+    // ------------------------------------------------------ parser reutilizable
+
+    /// Parsea una orden con el parser reutilizable y devuelve sus argumentos.
+    fn parse_con_parser(parser: &mut Parser, data: &[u8]) -> Option<Vec<Vec<u8>>> {
+        let mut buf = BytesMut::from(data);
+        match parser.try_parse(&mut buf) {
+            Ok(Some(ComandoLeido::Orden)) => {
+                Some(parser.args().iter().map(|arg| arg.to_vec()).collect())
+            }
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn el_parser_reutiliza_el_vector_de_argumentos() {
+        let mut parser = Parser::new();
+
+        // Una orden de cinco argumentos deja el vector con capacidad para cinco.
+        let primero = parse_con_parser(
+            &mut parser,
+            b"*5\r\n$1\r\na\r\n$1\r\nb\r\n$1\r\nc\r\n$1\r\nd\r\n$1\r\ne\r\n",
+        );
+        assert_eq!(
+            primero,
+            Some(vec![
+                b"a".to_vec(),
+                b"b".to_vec(),
+                b"c".to_vec(),
+                b"d".to_vec(),
+                b"e".to_vec()
+            ])
+        );
+        let capacidad = parser.capacidad_de_argumentos();
+        assert!(
+            capacidad >= 5,
+            "el vector deberia tener capacidad para cinco"
+        );
+
+        // Una orden mas corta no vuelve a cero la capacidad: el vector se
+        // reutiliza y el comando no reserva memoria para sus argumentos
+        // (RF-06.19).
+        let segundo = parse_con_parser(&mut parser, b"*2\r\n$1\r\na\r\n$1\r\nb\r\n");
+        assert_eq!(segundo, Some(vec![b"a".to_vec(), b"b".to_vec()]));
+        assert_eq!(
+            parser.capacidad_de_argumentos(),
+            capacidad,
+            "el vector de argumentos deberia reutilizarse (RF-06.19)"
+        );
+    }
+
+    #[test]
+    fn los_argumentos_del_parser_no_son_del_comando_anterior() {
+        let mut parser = Parser::new();
+        let _ = parse_con_parser(
+            &mut parser,
+            b"*3\r\n$3\r\nfoo\r\n$3\r\nbar\r\n$3\r\nbaz\r\n",
+        );
+        let segundo = parse_con_parser(&mut parser, b"*1\r\n$4\r\nPING\r\n");
+        assert_eq!(segundo, Some(vec![b"PING".to_vec()]));
+        assert_eq!(parser.args().len(), 1);
+    }
+
     #[test]
     fn el_dispatcher_parte_un_array_resp_como_antes() {
-        let (outcome, _) = parse_comando(b"*1\r\n$4\r\nPING\r\n");
+        let (outcome, _, _) = parse_comando(b"*1\r\n$4\r\nPING\r\n");
         assert_eq!(
             argumentos_inline(b"*1\r\n$4\r\nPING\r\n"),
             Some(vec![b"PING".to_vec()])
         );
-        assert!(matches!(outcome, Ok(Some(ComandoLeido::Orden(_)))));
+        assert!(matches!(outcome, Ok(Some(ComandoLeido::Orden))));
     }
 }

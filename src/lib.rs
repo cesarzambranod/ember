@@ -33,10 +33,22 @@ pub use error::EmberError;
 use std::sync::Arc;
 
 use bytes::{Bytes, BytesMut};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufWriter};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 
 use crate::store::EmberStore;
+
+/// Capacidad inicial del buffer de entrada de la conexion (64 KB).
+///
+/// Un lote de pipelining entra en una sola lectura, sin reallocaciones
+/// (RF-06.20).
+const BUFFER_ENTRADA: usize = 64 * 1024;
+
+/// Tope del lote de respuestas (64 KB).
+///
+/// El lote se escribe en cuanto llega a este tamaño: un lote enorme de
+/// respuestas no se acumula entero en memoria (RF-06.18).
+const TOPE_LOTE: usize = 64 * 1024;
 
 /// Atiende una conexion: lee frames RESP, ejecuta comandos y escribe respuestas.
 ///
@@ -44,6 +56,10 @@ use crate::store::EmberStore;
 /// a los demas. El socket es generico sobre `AsyncRead + AsyncWrite + Unpin`,
 /// asi los tests pueden usar `tokio::io::duplex` sin abrir puertos reales
 /// (RF-06.11).
+///
+/// Las respuestas del lote se acumulan en un buffer y se escriben una sola vez
+/// por lote (RF-06.18); el parser reutiliza el vector de argumentos de la
+/// conexion (RF-06.19).
 ///
 /// El bucle de lectura usa `tokio::select!` con `biased` entre el socket y el
 /// token de apagado: la cancelacion gana el empate, de modo que un cliente
@@ -58,9 +74,12 @@ pub async fn handle_client<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let (mut reader, writer) = tokio::io::split(socket);
-    let mut entrada = BytesMut::with_capacity(8 * 1024);
-    let mut salida = BufWriter::new(writer);
+    let (mut reader, mut writer) = tokio::io::split(socket);
+    // El buffer de entrada arranca en 64 KB (RF-06.20) y el lote de respuestas
+    // se acumula en un buffer propio (RF-06.18).
+    let mut entrada = BytesMut::with_capacity(BUFFER_ENTRADA);
+    let mut lote = BytesMut::with_capacity(BUFFER_ENTRADA);
+    let mut parser = protocol::Parser::new();
 
     loop {
         let leido = tokio::select! {
@@ -76,7 +95,7 @@ where
             Err(err) => {
                 // Un error de I/O cierra la conexion de forma ordenada, sin
                 // propagarse como panic (RNF-02.2).
-                let _ = salida.flush().await;
+                let _ = writer.write_all(&lote).await;
                 return Err(EmberError::Io(err));
             }
         }
@@ -85,39 +104,48 @@ where
         // consume nada cuando el frame esta incompleto (RF-01.2, RF-01.3), de
         // modo que los bytes que sobren quedan para la proxima lectura.
         loop {
-            match protocol::try_parse_command(&mut entrada) {
+            match parser.try_parse(&mut entrada) {
                 Ok(None) => break,
                 // Una linea inline en blanco se ignora: no hay respuesta
                 // (RF-01.15).
                 Ok(Some(protocol::ComandoLeido::Ignorar)) => continue,
-                Ok(Some(protocol::ComandoLeido::Orden(args))) => {
-                    let respuesta = responder(&args, &store);
-                    if let Err(err) = salida.write_all(&respuesta).await {
-                        let _ = salida.flush().await;
-                        return Err(EmberError::Io(err));
+                Ok(Some(protocol::ComandoLeido::Orden)) => {
+                    let respuesta = responder(parser.args(), &store);
+                    // Las respuestas del lote se acumulan (RF-06.18).
+                    lote.extend_from_slice(&respuesta);
+                    if lote.len() >= TOPE_LOTE {
+                        // El tope del lote acota la memoria: se escribe lo
+                        // acumulado y se sigue (RF-06.18).
+                        if let Err(err) = writer.write_all(&lote).await {
+                            return Err(EmberError::Io(err));
+                        }
+                        lote.clear();
                     }
                 }
                 Err(err) => {
-                    // Error de protocolo: se responde -ERR, se hace flush y se
-                    // cierra la conexion de forma ordenada (RF-01.12).
+                    // Error de protocolo: se responde -ERR y se cierra la
+                    // conexion de forma ordenada (RF-01.12).
                     let frame = commands::encode_error_frame(&err);
-                    let _ = salida.write_all(&frame).await;
-                    if let Err(io) = salida.flush().await {
-                        return Err(EmberError::Io(io));
-                    }
+                    lote.extend_from_slice(&frame);
+                    let _ = writer.write_all(&lote).await;
+                    lote.clear();
                     return Err(err);
                 }
             }
         }
 
-        // Flush del lote: amortiza las escrituras cuando hay pipelining y
-        // garantiza que la respuesta llegue antes de seguir leyendo (RNF-01.4).
-        if let Err(err) = salida.flush().await {
-            return Err(EmberError::Io(err));
+        // El lote se escribe una sola vez por lote: el pipelining paga una
+        // syscall, no una por comando (RF-06.18, RNF-01.4).
+        if !lote.is_empty() {
+            if let Err(err) = writer.write_all(&lote).await {
+                return Err(EmberError::Io(err));
+            }
+            lote.clear();
         }
     }
 
-    let _ = salida.flush().await;
+    // Lo que quedo del lote se escribe antes de cerrar (RF-06.16).
+    let _ = writer.write_all(&lote).await;
     Ok(())
 }
 

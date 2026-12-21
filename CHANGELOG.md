@@ -4,6 +4,27 @@ Registro de los cambios de Ember. El formato sigue
 [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) y el versionado
 [semántico](https://semver.org/lang/es/).
 
+## Unreleased
+
+### Added
+
+- **H26 — El camino pipelined** ([#28](https://github.com/cesarzambranod/ember/pull/28)): las
+  conexiones aceptadas usan `TCP_NODELAY`, las respuestas de un lote se acumulan en un buffer y
+  se escriben **una sola vez** por lote (con tope de 64 KB), el parser escribe los argumentos en
+  un vector que la conexión reutiliza y el buffer de entrada de la conexión arranca en 64 KB.
+  Con pipelining, Ember pasa de 15 k a 337 k ops/s con un cliente (22×) y alcanza a Redis 7.4
+  con 50 clientes: el techo era el algoritmo de Nagle, no el store. La medición vive en
+  `scripts/benchmark_pipelined.py` y en `BENCHMARKS.md`.
+
+### Changed
+
+**Ruptura de API de la biblioteca.** `protocol::try_parse_command` desaparece: el parser pasa a
+ser el tipo `protocol::Parser`, que se crea por conexión y reutiliza el vector de argumentos;
+los argumentos del comando parseado se leen en `Parser::args()` y `ComandoLeido::Orden` ya no
+lleva los argumentos dentro. El atajo `protocol::try_parse_array_of_bulk_strings` sigue igual.
+El **servidor** y el **cliente** no cambian de comportamiento: la ruptura es solo para quien use
+la biblioteca como biblioteca.
+
 ## 0.3.0 - 2026-12-21
 
 Tercer release de Ember. Suma tres historias de Redis que faltaban —la iteración del
