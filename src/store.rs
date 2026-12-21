@@ -105,11 +105,38 @@ impl Clock for SystemClock {
     }
 }
 
+/// El valor de una clave: un string o un hash.
+///
+/// Un hash es un mapa de campo a valor. Los dos tipos viven en el **mismo**
+/// mapa de entradas, asi que una clave nunca es las dos cosas a la vez
+/// (design.md § 4.7, D-17).
+#[derive(Debug, Clone)]
+pub enum Valor {
+    /// Un string binario.
+    Texto(Bytes),
+    /// Un hash: campo -> valor.
+    Hash(HashMap<Bytes, Bytes>),
+}
+
+/// Una lectura de clave, con su tipo.
+///
+/// `get` no puede expresar el error de Redis (`WRONGTYPE`), asi que existe
+/// `leer`, que distingue los tres estados bajo el mismo lock (D-18).
+#[derive(Debug, Clone)]
+pub enum Lectura {
+    /// La clave no existe (o ya expiro).
+    Ausente,
+    /// La clave existe y es un string.
+    Texto(Bytes),
+    /// La clave existe y es un hash.
+    Hash,
+}
+
 /// Una entrada del store: el valor y su expiracion opcional.
 #[derive(Debug, Clone)]
 pub struct Entry {
-    /// Valor almacenado, en camino binario.
-    pub value: Bytes,
+    /// Valor almacenado: un string o un hash.
+    pub valor: Valor,
     /// Instante en que la clave expira, si tiene TTL.
     pub expires_at: Option<Instant>,
 }
@@ -270,7 +297,13 @@ impl EmberStore {
                 shard.ttl_keys.remove(&key);
             }
         }
-        shard.data.insert(key, Entry { value, expires_at });
+        shard.data.insert(
+            key,
+            Entry {
+                valor: Valor::Texto(value),
+                expires_at,
+            },
+        );
     }
 
     /// Lee una clave.
@@ -278,10 +311,28 @@ impl EmberStore {
     /// Una clave expirada se trata como inexistente y se elimina fisicamente del
     /// mapa y del indice de TTL (RF-04.1, RF-04.11).
     pub fn get(&self, key: &[u8]) -> Option<Bytes> {
+        match self.leer(key) {
+            Lectura::Texto(valor) => Some(valor),
+            Lectura::Ausente | Lectura::Hash => None,
+        }
+    }
+
+    /// Lee una clave y dice de que tipo es.
+    ///
+    /// Los tres estados -ausente, string o hash- se resuelven bajo el mismo
+    /// lock, que es lo que permite responder `WRONGTYPE` sin una ventana
+    /// (D-18, RF-02.63).
+    pub fn leer(&self, key: &[u8]) -> Lectura {
         let now = self.clock.now();
         let mut shard = lock_shard(self.shard_for(key));
         purge_expired(&mut shard, key, now);
-        shard.data.get(key).map(|entry| entry.value.clone())
+        match shard.data.get(key) {
+            None => Lectura::Ausente,
+            Some(entry) => match &entry.valor {
+                Valor::Texto(valor) => Lectura::Texto(valor.clone()),
+                Valor::Hash(_) => Lectura::Hash,
+            },
+        }
     }
 
     /// Elimina una clave. Devuelve `true` si existia.
@@ -379,19 +430,25 @@ impl EmberStore {
         value: Bytes,
         ttl: Option<Duration>,
         options: SetOptions,
-    ) -> bool {
+    ) -> Result<bool, EmberError> {
         let now = self.clock.now();
         let mut shard = lock_shard(self.shard_for(&key));
         purge_expired(&mut shard, &key, now);
         let (existe, expires_at_previo) = match shard.data.get(&key) {
-            Some(entry) => (true, entry.expires_at),
+            Some(entry) => {
+                if !matches!(entry.valor, Valor::Texto(_)) {
+                    // Una clave de hash no es un string (RF-02.63).
+                    return Err(EmberError::WrongType);
+                }
+                (true, entry.expires_at)
+            }
             None => (false, None),
         };
         if options.nx && existe {
-            return false;
+            return Ok(false);
         }
         if options.xx && !existe {
-            return false;
+            return Ok(false);
         }
         // KEEPTTL conserva el vencimiento previo; si no, manda el TTL pedido
         // (y sin TTL, la clave sale del indice de expiracion, como en Redis).
@@ -407,8 +464,14 @@ impl EmberStore {
                 shard.ttl_keys.remove(&key);
             }
         }
-        shard.data.insert(key, Entry { value, expires_at });
-        true
+        shard.data.insert(
+            key,
+            Entry {
+                valor: Valor::Texto(value),
+                expires_at,
+            },
+        );
+        Ok(true)
     }
 
     /// Quita el TTL de una clave. Devuelve `true` si la clave tenia TTL.
@@ -441,7 +504,13 @@ impl EmberStore {
         let now = self.clock.now();
         let mut shard = lock_shard(self.shard_for(key));
         purge_expired(&mut shard, key, now);
-        shard.data.contains_key(key).then_some("string")
+        match shard.data.get(key) {
+            None => None,
+            Some(entry) => match &entry.valor {
+                Valor::Texto(_) => Some("string"),
+                Valor::Hash(_) => Some("hash"),
+            },
+        }
     }
 
     /// Cantidad de claves del keyspace.
@@ -615,7 +684,7 @@ impl EmberStore {
     /// Lee varias claves y devuelve los valores en el orden de las claves.
     ///
     /// Una clave inexistente o expirada aparece como `None` (RF-02.30).
-    pub fn get_many(&self, keys: &[Bytes]) -> Vec<Option<Bytes>> {
+    pub fn get_many(&self, keys: &[Bytes]) -> Result<Vec<Option<Bytes>>, EmberError> {
         let now = self.clock.now();
         let mut valores: Vec<Option<Bytes>> = vec![None; keys.len()];
         for (shard, indices) in self.group_by_shard(keys) {
@@ -623,17 +692,24 @@ impl EmberStore {
             for indice in indices {
                 let key = &keys[indice];
                 purge_expired(&mut guard, key, now);
-                valores[indice] = guard.data.get(key).map(|entry| entry.value.clone());
+                valores[indice] = match guard.data.get(key) {
+                    Some(entry) => match &entry.valor {
+                        Valor::Texto(valor) => Some(valor.clone()),
+                        // Una clave de hash no es un string (RF-02.63).
+                        Valor::Hash(_) => return Err(EmberError::WrongType),
+                    },
+                    None => None,
+                };
             }
         }
-        valores
+        Ok(valores)
     }
 
     /// Escribe varias claves de una vez.
     ///
     /// Las claves se agrupan por shard: cada shard se bloquea una sola vez. La
     /// operacion **no** es atomica entre shards (L-1) (RF-02.31).
-    pub fn set_many(&self, pares: &[(Bytes, Bytes)]) {
+    pub fn set_many(&self, pares: &[(Bytes, Bytes)]) -> Result<(), EmberError> {
         let mut grupos: Vec<Vec<usize>> = vec![Vec::new(); self.shards.len()];
         for (indice, (key, _)) in pares.iter().enumerate() {
             grupos[self.shard_index(key)].push(indice);
@@ -645,16 +721,25 @@ impl EmberStore {
             let mut guard = lock_shard(&self.shards[shard]);
             for indice in grupo {
                 let (key, value) = &pares[indice];
+                if guard
+                    .data
+                    .get(key)
+                    .is_some_and(|entry| matches!(entry.valor, Valor::Hash(_)))
+                {
+                    // Una clave de hash no es un string (RF-02.63).
+                    return Err(EmberError::WrongType);
+                }
                 guard.ttl_keys.remove(key);
                 guard.data.insert(
                     key.clone(),
                     Entry {
-                        value: value.clone(),
+                        valor: Valor::Texto(value.clone()),
                         expires_at: None,
                     },
                 );
             }
         }
+        Ok(())
     }
 
     /// Incrementa un contador en `delta` y devuelve el nuevo valor.
@@ -731,15 +816,18 @@ impl EmberStore {
     ///
     /// Si la clave no existe se crea con el valor concatenado y **sin** TTL; si
     /// existe, el apend **conserva** el TTL previo, como en Redis (RF-02.34).
-    pub fn append(&self, key: &[u8], valor: &[u8]) -> usize {
+    pub fn append(&self, key: &[u8], valor: &[u8]) -> Result<usize, EmberError> {
         let now = self.clock.now();
         let mut shard = lock_shard(self.shard_for(key));
         purge_expired(&mut shard, key, now);
-        let previo = shard
-            .data
-            .get(key)
-            .map(|entry| entry.value.clone())
-            .unwrap_or_default();
+        let previo = match shard.data.get(key) {
+            Some(entry) => match &entry.valor {
+                Valor::Texto(valor) => valor.clone(),
+                // Una clave de hash no es un string (RF-02.63).
+                Valor::Hash(_) => return Err(EmberError::WrongType),
+            },
+            None => Bytes::new(),
+        };
         let mut nuevo = Vec::with_capacity(previo.len() + valor.len());
         nuevo.extend_from_slice(&previo);
         nuevo.extend_from_slice(valor);
@@ -747,27 +835,33 @@ impl EmberStore {
         let value = Bytes::from(nuevo);
         match shard.data.get_mut(key) {
             // La clave existe: se conserva su `expires_at` (RF-02.34).
-            Some(entry) => entry.value = value,
+            Some(entry) => entry.valor = Valor::Texto(value),
             // La clave no existe: se crea sin TTL.
             None => {
                 shard.data.insert(
                     Bytes::copy_from_slice(key),
                     Entry {
-                        value,
+                        valor: Valor::Texto(value),
                         expires_at: None,
                     },
                 );
             }
         }
-        longitud
+        Ok(longitud)
     }
 
     /// Longitud del valor de una clave. `0` si la clave no existe (RF-02.35).
-    pub fn str_len(&self, key: &[u8]) -> usize {
+    pub fn str_len(&self, key: &[u8]) -> Result<usize, EmberError> {
         let now = self.clock.now();
         let mut shard = lock_shard(self.shard_for(key));
         purge_expired(&mut shard, key, now);
-        shard.data.get(key).map_or(0, |entry| entry.value.len())
+        match shard.data.get(key) {
+            None => Ok(0),
+            Some(entry) => match &entry.valor {
+                Valor::Texto(valor) => Ok(valor.len()),
+                Valor::Hash(_) => Err(EmberError::WrongType),
+            },
+        }
     }
 
     /// El tramo del valor entre `inicio` y `fin`, con los indices de Redis.
@@ -776,14 +870,18 @@ impl EmberStore {
     /// los que se salen del valor se recortan al rango valido. Una clave
     /// inexistente o un tramo vacio devuelven un buffer **vacio** (no bulk nil),
     /// como en Redis (RF-02.36).
-    pub fn get_range(&self, key: &[u8], inicio: i64, fin: i64) -> Bytes {
+    pub fn get_range(&self, key: &[u8], inicio: i64, fin: i64) -> Result<Bytes, EmberError> {
         let now = self.clock.now();
         let mut shard = lock_shard(self.shard_for(key));
         purge_expired(&mut shard, key, now);
         let Some(entry) = shard.data.get(key) else {
-            return Bytes::new();
+            return Ok(Bytes::new());
         };
-        let valor = &entry.value;
+        let valor = match &entry.valor {
+            Valor::Texto(valor) => valor,
+            // Una clave de hash no es un string (RF-02.63).
+            Valor::Hash(_) => return Err(EmberError::WrongType),
+        };
         let longitud = valor.len() as i64;
         let mut desde = if inicio < 0 {
             longitud + inicio
@@ -801,9 +899,9 @@ impl EmberStore {
             hasta = longitud - 1;
         }
         if longitud == 0 || desde > hasta || desde >= longitud {
-            return Bytes::new();
+            return Ok(Bytes::new());
         }
-        valor.slice(desde as usize..(hasta + 1) as usize)
+        Ok(valor.slice(desde as usize..(hasta + 1) as usize))
     }
 
     /// Escribe `valor` en el offset indicado y devuelve la longitud
@@ -824,11 +922,14 @@ impl EmberStore {
         let now = self.clock.now();
         let mut shard = lock_shard(self.shard_for(key));
         purge_expired(&mut shard, key, now);
-        let previo = shard
-            .data
-            .get(key)
-            .map(|entry| entry.value.clone())
-            .unwrap_or_default();
+        let previo = match shard.data.get(key) {
+            Some(entry) => match &entry.valor {
+                Valor::Texto(valor) => valor.clone(),
+                // Una clave de hash no es un string (RF-02.63).
+                Valor::Hash(_) => return Err(EmberError::WrongType),
+            },
+            None => Bytes::new(),
+        };
         if !shard.data.contains_key(key) && valor.is_empty() {
             // Redis no crea la clave cuando el valor a escribir esta vacio.
             return Ok(0);
@@ -841,12 +942,12 @@ impl EmberStore {
         let value = Bytes::from(nuevo);
         match shard.data.get_mut(key) {
             // La clave existe: se conserva su `expires_at` (RF-02.37).
-            Some(entry) => entry.value = value,
+            Some(entry) => entry.valor = Valor::Texto(value),
             None => {
                 shard.data.insert(
                     Bytes::copy_from_slice(key),
                     Entry {
-                        value,
+                        valor: Valor::Texto(value),
                         expires_at: None,
                     },
                 );
@@ -857,31 +958,45 @@ impl EmberStore {
 
     /// Lee el valor, escribe otro y **quita** el TTL, como el `GETSET` de
     /// Redis (RF-02.38).
-    pub fn get_set(&self, key: &[u8], valor: Bytes) -> Option<Bytes> {
+    pub fn get_set(&self, key: &[u8], valor: Bytes) -> Result<Option<Bytes>, EmberError> {
         let now = self.clock.now();
         let mut shard = lock_shard(self.shard_for(key));
         purge_expired(&mut shard, key, now);
-        let previo = shard.data.get(key).map(|entry| entry.value.clone());
+        let previo = match shard.data.get(key) {
+            Some(entry) => match &entry.valor {
+                Valor::Texto(valor) => Some(valor.clone()),
+                // Una clave de hash no es un string (RF-02.63).
+                Valor::Hash(_) => return Err(EmberError::WrongType),
+            },
+            None => None,
+        };
         shard.ttl_keys.remove(key);
         shard.data.insert(
             Bytes::copy_from_slice(key),
             Entry {
-                value: valor,
+                valor: Valor::Texto(valor),
                 expires_at: None,
             },
         );
-        previo
+        Ok(previo)
     }
 
     /// Lee el valor y **borra** la clave, como el `GETDEL` de Redis (RF-02.39).
-    pub fn get_del(&self, key: &[u8]) -> Option<Bytes> {
+    pub fn get_del(&self, key: &[u8]) -> Result<Option<Bytes>, EmberError> {
         let now = self.clock.now();
         let mut shard = lock_shard(self.shard_for(key));
         purge_expired(&mut shard, key, now);
-        let valor = shard.data.get(key).map(|entry| entry.value.clone());
+        let valor = match shard.data.get(key) {
+            Some(entry) => match &entry.valor {
+                Valor::Texto(valor) => Some(valor.clone()),
+                // Una clave de hash no es un string (RF-02.63).
+                Valor::Hash(_) => return Err(EmberError::WrongType),
+            },
+            None => None,
+        };
         shard.data.remove(key);
         shard.ttl_keys.remove(key);
-        valor
+        Ok(valor)
     }
 
     /// Lee el valor y ajusta el TTL segun la opcion.
@@ -889,13 +1004,25 @@ impl EmberStore {
     /// `ttl` fija el plazo (sobrescribiendo el previo), `persist` quita el TTL
     /// y sin ninguno de los dos el TTL no cambia. Una clave inexistente **no**
     /// se crea (RF-02.40).
-    pub fn get_ex(&self, key: &[u8], ttl: Option<Duration>, persist: bool) -> Option<Bytes> {
+    pub fn get_ex(
+        &self,
+        key: &[u8],
+        ttl: Option<Duration>,
+        persist: bool,
+    ) -> Result<Option<Bytes>, EmberError> {
         let now = self.clock.now();
         let mut shard = lock_shard(self.shard_for(key));
         purge_expired(&mut shard, key, now);
         let (guardada, valor) = {
-            let (guardada, entry) = shard.data.get_key_value(key)?;
-            (guardada.clone(), entry.value.clone())
+            let Some((guardada, entry)) = shard.data.get_key_value(key) else {
+                return Ok(None);
+            };
+            let valor = match &entry.valor {
+                Valor::Texto(valor) => valor.clone(),
+                // Una clave de hash no es un string (RF-02.63).
+                Valor::Hash(_) => return Err(EmberError::WrongType),
+            };
+            (guardada.clone(), valor)
         };
         if persist {
             if let Some(entry) = shard.data.get_mut(key) {
@@ -909,7 +1036,7 @@ impl EmberStore {
             }
             shard.ttl_keys.insert(guardada);
         }
-        Some(valor)
+        Ok(Some(valor))
     }
 
     /// Copia el valor y el TTL de `origen` a `destino` (RF-02.41).
@@ -1056,12 +1183,12 @@ impl EmberStore {
     ///
     /// Es la primera fase de `copy`, `rename` y `rename_nx`: toma el lock de
     /// un solo shard y lo suelta antes de seguir (RF-02.47).
-    fn leer_para_copiar(&self, origen: &[u8]) -> Result<(Bytes, Option<Instant>), EmberError> {
+    fn leer_para_copiar(&self, origen: &[u8]) -> Result<(Valor, Option<Instant>), EmberError> {
         let now = self.clock.now();
         let mut shard = lock_shard(self.shard_for(origen));
         purge_expired(&mut shard, origen, now);
         match shard.data.get(origen) {
-            Some(entry) => Ok((entry.value.clone(), entry.expires_at)),
+            Some(entry) => Ok((entry.valor.clone(), entry.expires_at)),
             None => Err(EmberError::NoSuchKey),
         }
     }
@@ -1074,7 +1201,7 @@ impl EmberStore {
         &self,
         shard: &mut Shard,
         destino: &[u8],
-        valor: Bytes,
+        valor: Valor,
         expires_at: Option<Instant>,
     ) {
         match expires_at {
@@ -1085,13 +1212,9 @@ impl EmberStore {
                 shard.ttl_keys.remove(destino);
             }
         }
-        shard.data.insert(
-            Bytes::copy_from_slice(destino),
-            Entry {
-                value: valor,
-                expires_at,
-            },
-        );
+        shard
+            .data
+            .insert(Bytes::copy_from_slice(destino), Entry { valor, expires_at });
     }
 
     /// Borra el origen de un renombrado: la tercera y ultima fase.
@@ -1101,6 +1224,280 @@ impl EmberStore {
         purge_expired(&mut shard, origen, now);
         shard.data.remove(origen);
         shard.ttl_keys.remove(origen);
+    }
+
+    // ------------------------------------------------------ H18: los hashes
+
+    /// Escribe campos en un hash y devuelve cuantos campos **nuevos** se
+    /// crearon (RF-02.49).
+    ///
+    /// Crea el hash si la clave no existe. Si la clave guarda un string, es un
+    /// error de tipo (RF-02.63).
+    pub fn hset(&self, key: &[u8], pares: &[(Bytes, Bytes)]) -> Result<usize, EmberError> {
+        if pares.is_empty() {
+            return Ok(0);
+        }
+        let now = self.clock.now();
+        let mut shard = lock_shard(self.shard_for(key));
+        purge_expired(&mut shard, key, now);
+        let entrada = shard
+            .data
+            .entry(Bytes::copy_from_slice(key))
+            .or_insert_with(|| Entry {
+                valor: Valor::Hash(HashMap::new()),
+                expires_at: None,
+            });
+        let campos = match &mut entrada.valor {
+            Valor::Hash(campos) => campos,
+            // Una clave de hash no es un string (RF-02.63).
+            Valor::Texto(_) => return Err(EmberError::WrongType),
+        };
+        let mut nuevos = 0;
+        for (campo, valor) in pares {
+            if !campos.contains_key(campo) {
+                nuevos += 1;
+            }
+            campos.insert(campo.clone(), valor.clone());
+        }
+        Ok(nuevos)
+    }
+
+    /// Escribe un campo solo si todavia no existe (RF-02.59).
+    ///
+    /// Devuelve `true` si el campo se creo; si ya existia, la clave queda
+    /// **intacta**.
+    pub fn hsetnx(&self, key: &[u8], campo: &[u8], valor: Bytes) -> Result<bool, EmberError> {
+        let now = self.clock.now();
+        let mut shard = lock_shard(self.shard_for(key));
+        purge_expired(&mut shard, key, now);
+        let entrada = shard
+            .data
+            .entry(Bytes::copy_from_slice(key))
+            .or_insert_with(|| Entry {
+                valor: Valor::Hash(HashMap::new()),
+                expires_at: None,
+            });
+        let campos = match &mut entrada.valor {
+            Valor::Hash(campos) => campos,
+            // Una clave de hash no es un string (RF-02.63).
+            Valor::Texto(_) => return Err(EmberError::WrongType),
+        };
+        if campos.contains_key(campo) {
+            return Ok(false);
+        }
+        campos.insert(Bytes::copy_from_slice(campo), valor);
+        Ok(true)
+    }
+
+    /// Lee un campo del hash (RF-02.50).
+    ///
+    /// Devuelve `None` si el campo no existe (o si la clave no existe).
+    pub fn hget(&self, key: &[u8], campo: &[u8]) -> Result<Option<Bytes>, EmberError> {
+        let now = self.clock.now();
+        let mut shard = lock_shard(self.shard_for(key));
+        purge_expired(&mut shard, key, now);
+        match shard.data.get(key) {
+            None => Ok(None),
+            Some(entry) => match &entry.valor {
+                Valor::Hash(campos) => Ok(campos.get(campo).cloned()),
+                Valor::Texto(_) => Err(EmberError::WrongType),
+            },
+        }
+    }
+
+    /// Lee varios campos del hash, en el orden pedido (RF-02.55).
+    pub fn hmget(&self, key: &[u8], campos: &[Bytes]) -> Result<Vec<Option<Bytes>>, EmberError> {
+        let now = self.clock.now();
+        let mut shard = lock_shard(self.shard_for(key));
+        purge_expired(&mut shard, key, now);
+        let hash = match shard.data.get(key) {
+            None => return Ok(vec![None; campos.len()]),
+            Some(entry) => match &entry.valor {
+                Valor::Hash(campos) => campos,
+                Valor::Texto(_) => return Err(EmberError::WrongType),
+            },
+        };
+        Ok(campos
+            .iter()
+            .map(|campo| hash.get(campo).cloned())
+            .collect())
+    }
+
+    /// Borra campos del hash y devuelve cuantos se borraron (RF-02.51).
+    ///
+    /// Si el hash se queda **sin campos**, la clave desaparece del keyspace: sale
+    /// del mapa y del indice de TTL, como en Redis (RF-02.65).
+    pub fn hdel(&self, key: &[u8], campos: &[Bytes]) -> Result<usize, EmberError> {
+        let now = self.clock.now();
+        let mut shard = lock_shard(self.shard_for(key));
+        purge_expired(&mut shard, key, now);
+        let (borrados, vacio) = {
+            let Some(entrada) = shard.data.get_mut(key) else {
+                return Ok(0);
+            };
+            let hash = match &mut entrada.valor {
+                Valor::Hash(campos) => campos,
+                // Una clave de hash no es un string (RF-02.63).
+                Valor::Texto(_) => return Err(EmberError::WrongType),
+            };
+            let mut borrados = 0;
+            for campo in campos {
+                if hash.remove(campo).is_some() {
+                    borrados += 1;
+                }
+            }
+            (borrados, hash.is_empty())
+        };
+        if vacio {
+            shard.data.remove(key);
+            shard.ttl_keys.remove(key);
+        }
+        Ok(borrados)
+    }
+
+    /// Indica si el hash tiene un campo (RF-02.52).
+    pub fn hexists(&self, key: &[u8], campo: &[u8]) -> Result<bool, EmberError> {
+        Ok(self.hget(key, campo)?.is_some())
+    }
+
+    /// Cantidad de campos del hash (RF-02.53).
+    pub fn hlen(&self, key: &[u8]) -> Result<usize, EmberError> {
+        let now = self.clock.now();
+        let mut shard = lock_shard(self.shard_for(key));
+        purge_expired(&mut shard, key, now);
+        match shard.data.get(key) {
+            None => Ok(0),
+            Some(entry) => match &entry.valor {
+                Valor::Hash(campos) => Ok(campos.len()),
+                Valor::Texto(_) => Err(EmberError::WrongType),
+            },
+        }
+    }
+
+    /// Longitud del valor de un campo (RF-02.62).
+    pub fn hstrlen(&self, key: &[u8], campo: &[u8]) -> Result<usize, EmberError> {
+        Ok(self.hget(key, campo)?.map_or(0, |valor| valor.len()))
+    }
+
+    /// Los campos del hash, ordenados por bytes (RF-02.60).
+    pub fn hkeys(&self, key: &[u8]) -> Result<Vec<Bytes>, EmberError> {
+        Ok(self
+            .campos_ordenados(key)?
+            .into_iter()
+            .map(|(campo, _)| campo)
+            .collect())
+    }
+
+    /// Los valores del hash, en el mismo orden que `hkeys` (RF-02.61).
+    pub fn hvals(&self, key: &[u8]) -> Result<Vec<Bytes>, EmberError> {
+        Ok(self
+            .campos_ordenados(key)?
+            .into_iter()
+            .map(|(_, valor)| valor)
+            .collect())
+    }
+
+    /// Todos los campos y valores del hash, ordenados por bytes (RF-02.54).
+    pub fn hgetall(&self, key: &[u8]) -> Result<Vec<(Bytes, Bytes)>, EmberError> {
+        self.campos_ordenados(key)
+    }
+
+    /// Los campos del hash **ordenados por bytes**.
+    ///
+    /// El `HashMap` de los campos no tiene orden estable, asi que ordenar hace
+    /// la respuesta reproducible y el cursor de `HSCAN` reanudable (design.md
+    /// § 4.7). El coste es `O(n log n)` por llamada: el limite L-14.
+    fn campos_ordenados(&self, key: &[u8]) -> Result<Vec<(Bytes, Bytes)>, EmberError> {
+        let now = self.clock.now();
+        let mut shard = lock_shard(self.shard_for(key));
+        purge_expired(&mut shard, key, now);
+        match shard.data.get(key) {
+            None => Ok(Vec::new()),
+            Some(entry) => match &entry.valor {
+                Valor::Hash(campos) => {
+                    let mut pares: Vec<(Bytes, Bytes)> = campos
+                        .iter()
+                        .map(|(campo, valor)| (campo.clone(), valor.clone()))
+                        .collect();
+                    pares.sort_by(|a, b| a.0.cmp(&b.0));
+                    Ok(pares)
+                }
+                Valor::Texto(_) => Err(EmberError::WrongType),
+            },
+        }
+    }
+
+    /// Incrementa un campo numerico del hash (RF-02.57).
+    ///
+    /// El hash y el campo se crean si no existen (el campo arranca en cero). Un
+    /// valor que no es un entero o un desborde dejan el hash **intacto**.
+    pub fn hincrby(&self, key: &[u8], campo: &[u8], delta: i64) -> Result<i64, EmberError> {
+        let now = self.clock.now();
+        let mut shard = lock_shard(self.shard_for(key));
+        purge_expired(&mut shard, key, now);
+        let entrada = shard
+            .data
+            .entry(Bytes::copy_from_slice(key))
+            .or_insert_with(|| Entry {
+                valor: Valor::Hash(HashMap::new()),
+                expires_at: None,
+            });
+        let hash = match &mut entrada.valor {
+            Valor::Hash(campos) => campos,
+            // Una clave de hash no es un string (RF-02.63).
+            Valor::Texto(_) => return Err(EmberError::WrongType),
+        };
+        let actual = match hash.get(campo) {
+            Some(valor) => parse_counter(valor)?,
+            None => 0,
+        };
+        let nuevo = actual.checked_add(delta).ok_or(EmberError::Overflow)?;
+        hash.insert(Bytes::copy_from_slice(campo), encode_counter(nuevo));
+        Ok(nuevo)
+    }
+
+    /// Recorre los campos del hash con un cursor opaco (RF-02.58).
+    ///
+    /// El cursor es la posicion dentro de los campos **ordenados por bytes**:
+    /// un cursor devuelto como `0` significa que la iteracion termino. Como
+    /// el hash vive en un solo shard, el cursor no necesita la parte de shard
+    /// que usa `SCAN` (RF-09.2).
+    ///
+    /// `count` es una pista y la inspeccion esta acotada a
+    /// `count * MAX_INSPECCIONES_POR_LOTE` campos por llamada (RF-09.13).
+    pub fn hscan(
+        &self,
+        key: &[u8],
+        cursor: u64,
+        count: usize,
+        patron: Option<&Pattern>,
+    ) -> Result<(Vec<(Bytes, Bytes)>, u64), EmberError> {
+        let pares = self.campos_ordenados(key)?;
+        let limite = count.max(1);
+        let inicio = usize::try_from(cursor).unwrap_or(usize::MAX);
+        if inicio >= pares.len() {
+            return Ok((Vec::new(), 0));
+        }
+        let mut lote = Vec::new();
+        let mut inspeccionadas = 0;
+        let mut indice = inicio;
+        while indice < pares.len() && lote.len() < limite {
+            if inspeccionadas >= limite * MAX_INSPECCIONES_POR_LOTE {
+                break;
+            }
+            inspeccionadas += 1;
+            let (campo, valor) = &pares[indice];
+            if patron.is_none_or(|p| p.coincide(campo)) {
+                lote.push((campo.clone(), valor.clone()));
+            }
+            indice += 1;
+        }
+        let siguiente = if indice >= pares.len() {
+            0
+        } else {
+            indice as u64
+        };
+        Ok((lote, siguiente))
     }
 
     /// Barreja un shard con el presupuesto MAX_SAMPLES_PER_TICK.
@@ -1186,20 +1583,27 @@ impl EmberStore {
         // La clave inexistente arranca en cero; la existente aporta su valor.
         let (actual, existed) = match shard.data.get(key) {
             None => (0, false),
-            Some(entry) => (parse_counter(&entry.value)?, true),
+            Some(entry) => {
+                let valor = match &entry.valor {
+                    Valor::Texto(valor) => valor,
+                    // Un hash no es un contador (RF-02.63).
+                    Valor::Hash(_) => return Err(EmberError::WrongType),
+                };
+                (parse_counter(valor)?, true)
+            }
         };
 
         let nuevo = actual.checked_add(delta).ok_or(EmberError::Overflow)?;
 
         if existed {
             if let Some(entry) = shard.data.get_mut(key) {
-                entry.value = encode_counter(nuevo);
+                entry.valor = Valor::Texto(encode_counter(nuevo));
             }
         } else {
             shard.data.insert(
                 Bytes::copy_from_slice(key),
                 Entry {
-                    value: encode_counter(nuevo),
+                    valor: Valor::Texto(encode_counter(nuevo)),
                     expires_at: None,
                 },
             );
@@ -2278,8 +2682,12 @@ mod tests {
             xx: false,
             keep_ttl: false,
         };
-        assert!(store.set_with(key.clone(), Bytes::from_static(b"v"), None, nx));
-        assert!(!store.set_with(key.clone(), Bytes::from_static(b"v2"), None, nx));
+        assert!(store
+            .set_with(key.clone(), Bytes::from_static(b"v"), None, nx)
+            .unwrap());
+        assert!(!store
+            .set_with(key.clone(), Bytes::from_static(b"v2"), None, nx)
+            .unwrap());
         assert_eq!(store.get(&key), Some(Bytes::from_static(b"v")));
 
         let xx = SetOptions {
@@ -2289,11 +2697,15 @@ mod tests {
         };
         let otra = Bytes::from_static(b"otra");
         // XX sobre una clave inexistente no escribe.
-        assert!(!store.set_with(otra.clone(), Bytes::from_static(b"v"), None, xx));
+        assert!(!store
+            .set_with(otra.clone(), Bytes::from_static(b"v"), None, xx)
+            .unwrap());
         assert!(!store.exists(&otra));
         // Con la clave existente, XX escribe.
         store.set(otra.clone(), Bytes::from_static(b"antes"), None);
-        assert!(store.set_with(otra.clone(), Bytes::from_static(b"v"), None, xx));
+        assert!(store
+            .set_with(otra.clone(), Bytes::from_static(b"v"), None, xx)
+            .unwrap());
         assert_eq!(store.get(&otra), Some(Bytes::from_static(b"v")));
     }
 
@@ -2313,7 +2725,9 @@ mod tests {
             xx: false,
             keep_ttl: true,
         };
-        assert!(store.set_with(key.clone(), Bytes::from_static(b"v2"), None, opciones));
+        assert!(store
+            .set_with(key.clone(), Bytes::from_static(b"v2"), None, opciones)
+            .unwrap());
         assert_eq!(store.ttl(&key), Ttl::ExpiresIn(Duration::from_secs(50)));
     }
 
@@ -2368,12 +2782,14 @@ mod tests {
             (Bytes::from_static(b"a"), Bytes::from_static(b"1")),
             (Bytes::from_static(b"b"), Bytes::from_static(b"2")),
         ];
-        store.set_many(&pares);
-        let leidos = store.get_many(&[
-            Bytes::from_static(b"b"),
-            Bytes::from_static(b"no-existe"),
-            Bytes::from_static(b"a"),
-        ]);
+        store.set_many(&pares).unwrap();
+        let leidos = store
+            .get_many(&[
+                Bytes::from_static(b"b"),
+                Bytes::from_static(b"no-existe"),
+                Bytes::from_static(b"a"),
+            ])
+            .unwrap();
         assert_eq!(leidos[0], Some(Bytes::from_static(b"2")));
         assert_eq!(leidos[1], None);
         assert_eq!(leidos[2], Some(Bytes::from_static(b"1")));
@@ -2570,7 +2986,7 @@ mod tests {
     #[test]
     fn append_crea_la_clave_sin_ttl_y_devuelve_la_longitud() {
         let (_clock, store) = store_manual();
-        assert_eq!(store.append(b"k", b"hola"), 4);
+        assert_eq!(store.append(b"k", b"hola").unwrap(), 4);
         assert_eq!(store.get(b"k"), Some(Bytes::from_static(b"hola")));
         assert!(matches!(store.ttl(b"k"), Ttl::NoExpiry));
     }
@@ -2583,7 +2999,7 @@ mod tests {
             Bytes::from_static(b"ho"),
             Some(Duration::from_secs(60)),
         );
-        assert_eq!(store.append(b"k", b"la"), 4);
+        assert_eq!(store.append(b"k", b"la").unwrap(), 4);
         assert_eq!(store.get(b"k"), Some(Bytes::from_static(b"hola")));
         assert!(matches!(store.ttl(b"k"), Ttl::ExpiresIn(_)));
         clock.advance(Duration::from_secs(61));
@@ -2593,9 +3009,9 @@ mod tests {
     #[test]
     fn str_len_devuelve_cero_si_la_clave_no_existe() {
         let (_clock, store) = store_manual();
-        assert_eq!(store.str_len(b"k"), 0);
+        assert_eq!(store.str_len(b"k").unwrap(), 0);
         store.set(Bytes::from_static(b"k"), Bytes::from_static(b"hola"), None);
-        assert_eq!(store.str_len(b"k"), 4);
+        assert_eq!(store.str_len(b"k").unwrap(), 4);
     }
 
     #[test]
@@ -2606,20 +3022,26 @@ mod tests {
             Bytes::from_static(b"Hello World"),
             None,
         );
-        assert_eq!(store.get_range(b"k", 0, 4), Bytes::from_static(b"Hello"));
-        assert_eq!(store.get_range(b"k", -5, -1), Bytes::from_static(b"World"));
         assert_eq!(
-            store.get_range(b"k", 0, 100),
+            store.get_range(b"k", 0, 4).unwrap(),
+            Bytes::from_static(b"Hello")
+        );
+        assert_eq!(
+            store.get_range(b"k", -5, -1).unwrap(),
+            Bytes::from_static(b"World")
+        );
+        assert_eq!(
+            store.get_range(b"k", 0, 100).unwrap(),
             Bytes::from_static(b"Hello World")
         );
-        assert_eq!(store.get_range(b"k", 100, 200), Bytes::new());
-        assert_eq!(store.get_range(b"k", 5, 2), Bytes::new());
+        assert_eq!(store.get_range(b"k", 100, 200).unwrap(), Bytes::new());
+        assert_eq!(store.get_range(b"k", 5, 2).unwrap(), Bytes::new());
     }
 
     #[test]
     fn get_range_de_una_clave_inexistente_es_vacio() {
         let (_clock, store) = store_manual();
-        assert_eq!(store.get_range(b"k", 0, -1), Bytes::new());
+        assert_eq!(store.get_range(b"k", 0, -1).unwrap(), Bytes::new());
     }
 
     #[test]
@@ -2666,7 +3088,7 @@ mod tests {
             Some(Duration::from_secs(60)),
         );
         assert_eq!(
-            store.get_set(b"k", Bytes::from_static(b"n")),
+            store.get_set(b"k", Bytes::from_static(b"n")).unwrap(),
             Some(Bytes::from_static(b"v"))
         );
         assert_eq!(store.get(b"k"), Some(Bytes::from_static(b"n")));
@@ -2676,7 +3098,7 @@ mod tests {
     #[test]
     fn get_set_sobre_una_clave_inexistente_devuelve_none() {
         let (_clock, store) = store_manual();
-        assert_eq!(store.get_set(b"k", Bytes::from_static(b"n")), None);
+        assert_eq!(store.get_set(b"k", Bytes::from_static(b"n")).unwrap(), None);
         assert_eq!(store.get(b"k"), Some(Bytes::from_static(b"n")));
     }
 
@@ -2684,9 +3106,9 @@ mod tests {
     fn get_del_devuelve_el_valor_y_borra_la_clave() {
         let (_clock, store) = store_manual();
         store.set(Bytes::from_static(b"k"), Bytes::from_static(b"v"), None);
-        assert_eq!(store.get_del(b"k"), Some(Bytes::from_static(b"v")));
+        assert_eq!(store.get_del(b"k").unwrap(), Some(Bytes::from_static(b"v")));
         assert!(!store.exists(b"k"));
-        assert_eq!(store.get_del(b"k"), None);
+        assert_eq!(store.get_del(b"k").unwrap(), None);
     }
 
     #[test]
@@ -2694,7 +3116,9 @@ mod tests {
         let (clock, store) = store_manual();
         store.set(Bytes::from_static(b"k"), Bytes::from_static(b"v"), None);
         assert_eq!(
-            store.get_ex(b"k", Some(Duration::from_secs(60)), false),
+            store
+                .get_ex(b"k", Some(Duration::from_secs(60)), false)
+                .unwrap(),
             Some(Bytes::from_static(b"v"))
         );
         assert!(matches!(store.ttl(b"k"), Ttl::ExpiresIn(_)));
@@ -2711,7 +3135,7 @@ mod tests {
             Some(Duration::from_secs(60)),
         );
         assert_eq!(
-            store.get_ex(b"k", None, true),
+            store.get_ex(b"k", None, true).unwrap(),
             Some(Bytes::from_static(b"v"))
         );
         assert!(matches!(store.ttl(b"k"), Ttl::NoExpiry));
@@ -2721,7 +3145,9 @@ mod tests {
     fn get_ex_sobre_una_clave_inexistente_no_crea_la_clave() {
         let (_clock, store) = store_manual();
         assert_eq!(
-            store.get_ex(b"k", Some(Duration::from_secs(60)), false),
+            store
+                .get_ex(b"k", Some(Duration::from_secs(60)), false)
+                .unwrap(),
             None
         );
         assert!(!store.exists(b"k"));
@@ -2878,5 +3304,279 @@ mod tests {
         store.set(Bytes::from_static(b"k"), Bytes::from_static(b"v"), None);
         assert!(store.pexpire(b"k", Duration::ZERO));
         assert!(!store.exists(b"k"));
+    }
+    // ------------------------------------------------------- H18: los hashes
+
+    /// Un hash con dos campos, para las pruebas de lectura.
+    fn hash_de_ejemplo() -> Vec<(Bytes, Bytes)> {
+        vec![
+            (Bytes::from_static(b"f1"), Bytes::from_static(b"v1")),
+            (Bytes::from_static(b"f2"), Bytes::from_static(b"v2")),
+        ]
+    }
+
+    #[test]
+    fn hset_crea_el_hash_y_devuelve_los_campos_nuevos() {
+        let (_clock, store) = store_manual();
+        assert_eq!(store.hset(b"h", &hash_de_ejemplo()).unwrap(), 2);
+        // Sobrescribir un campo que ya existe no cuenta como campo nuevo.
+        let otros = vec![(Bytes::from_static(b"f1"), Bytes::from_static(b"otro"))];
+        assert_eq!(store.hset(b"h", &otros).unwrap(), 0);
+        assert_eq!(
+            store.hget(b"h", b"f1").unwrap(),
+            Some(Bytes::from_static(b"otro"))
+        );
+    }
+
+    #[test]
+    fn hset_sobre_un_string_devuelve_wrongtype_y_no_toca_la_clave() {
+        let (_clock, store) = store_manual();
+        store.set(Bytes::from_static(b"k"), Bytes::from_static(b"v"), None);
+        assert!(matches!(
+            store.hset(b"k", &hash_de_ejemplo()),
+            Err(EmberError::WrongType)
+        ));
+        // La clave sigue siendo el string que era.
+        assert_eq!(store.get(b"k"), Some(Bytes::from_static(b"v")));
+        assert_eq!(store.value_type(b"k"), Some("string"));
+    }
+
+    #[test]
+    fn hsetnx_solo_crea_el_campo_si_no_existe() {
+        let (_clock, store) = store_manual();
+        assert!(store.hsetnx(b"h", b"f", Bytes::from_static(b"v1")).unwrap());
+        assert!(!store.hsetnx(b"h", b"f", Bytes::from_static(b"v2")).unwrap());
+        // El valor original no se toco.
+        assert_eq!(
+            store.hget(b"h", b"f").unwrap(),
+            Some(Bytes::from_static(b"v1"))
+        );
+    }
+
+    #[test]
+    fn hget_y_hmget_leen_los_campos_en_el_order_pedido() {
+        let (_clock, store) = store_manual();
+        store.hset(b"h", &hash_de_ejemplo()).unwrap();
+        assert_eq!(
+            store.hget(b"h", b"f1").unwrap(),
+            Some(Bytes::from_static(b"v1"))
+        );
+        // Un campo que no existe y una clave que no existe son ambos `None`.
+        assert_eq!(store.hget(b"h", b"no-existe").unwrap(), None);
+        assert_eq!(store.hget(b"no-existe", b"f1").unwrap(), None);
+        let leidos = store
+            .hmget(
+                b"h",
+                &[Bytes::from_static(b"f2"), Bytes::from_static(b"no")],
+            )
+            .unwrap();
+        assert_eq!(leidos, vec![Some(Bytes::from_static(b"v2")), None]);
+    }
+
+    #[test]
+    fn hdel_borra_campos_y_la_clave_se_van_sin_campos() {
+        let (_clock, store) = store_manual();
+        store.hset(b"h", &hash_de_ejemplo()).unwrap();
+        assert_eq!(store.hdel(b"h", &[Bytes::from_static(b"f1")]).unwrap(), 1);
+        // Borrar un campo que no existe no cuenta.
+        assert_eq!(store.hdel(b"h", &[Bytes::from_static(b"f1")]).unwrap(), 0);
+        assert!(store.exists(b"h"));
+        // El ultimo campo se va: la clave desaparece del keyspace.
+        assert_eq!(store.hdel(b"h", &[Bytes::from_static(b"f2")]).unwrap(), 1);
+        assert!(!store.exists(b"h"));
+        assert_eq!(store.len(), 0);
+    }
+
+    #[test]
+    fn hexists_hlen_y_hstrlen() {
+        let (_clock, store) = store_manual();
+        store
+            .hset(
+                b"h",
+                &[(Bytes::from_static(b"f1"), Bytes::from_static(b"hola"))],
+            )
+            .unwrap();
+        assert!(store.hexists(b"h", b"f1").unwrap());
+        assert!(!store.hexists(b"h", b"f2").unwrap());
+        assert_eq!(store.hlen(b"h").unwrap(), 1);
+        assert_eq!(store.hstrlen(b"h", b"f1").unwrap(), 4);
+        assert_eq!(store.hstrlen(b"h", b"no-existe").unwrap(), 0);
+        assert_eq!(store.hlen(b"no-existe").unwrap(), 0);
+    }
+
+    #[test]
+    fn hkeys_hvals_y_hgetall_devuelven_los_campos_ordenados() {
+        let (_clock, store) = store_manual();
+        store
+            .hset(
+                b"h",
+                &[
+                    (Bytes::from_static(b"b"), Bytes::from_static(b"2")),
+                    (Bytes::from_static(b"a"), Bytes::from_static(b"1")),
+                    (Bytes::from_static(b"c"), Bytes::from_static(b"3")),
+                ],
+            )
+            .unwrap();
+        assert_eq!(
+            store.hkeys(b"h").unwrap(),
+            vec![
+                Bytes::from_static(b"a"),
+                Bytes::from_static(b"b"),
+                Bytes::from_static(b"c")
+            ]
+        );
+        assert_eq!(
+            store.hvals(b"h").unwrap(),
+            vec![
+                Bytes::from_static(b"1"),
+                Bytes::from_static(b"2"),
+                Bytes::from_static(b"3")
+            ]
+        );
+        assert_eq!(
+            store.hgetall(b"h").unwrap(),
+            vec![
+                (Bytes::from_static(b"a"), Bytes::from_static(b"1")),
+                (Bytes::from_static(b"b"), Bytes::from_static(b"2")),
+                (Bytes::from_static(b"c"), Bytes::from_static(b"3")),
+            ]
+        );
+    }
+
+    #[test]
+    fn hincrby_incrementa_un_campo_numerico() {
+        let (_clock, store) = store_manual();
+        assert_eq!(store.hincrby(b"h", b"n", 5).unwrap(), 5);
+        assert_eq!(store.hincrby(b"h", b"n", -2).unwrap(), 3);
+        // Un campo que no es un entero es un error y deja el hash intacto.
+        store
+            .hset(
+                b"h",
+                &[(Bytes::from_static(b"n"), Bytes::from_static(b"hola"))],
+            )
+            .unwrap();
+        assert!(store.hincrby(b"h", b"n", 1).is_err());
+        assert_eq!(
+            store.hget(b"h", b"n").unwrap(),
+            Some(Bytes::from_static(b"hola"))
+        );
+    }
+
+    #[test]
+    fn hscan_recorre_los_campos_y_termina_con_cursor_cero() {
+        let (_clock, store) = store_manual();
+        store
+            .hset(
+                b"h",
+                &[
+                    (Bytes::from_static(b"a"), Bytes::from_static(b"1")),
+                    (Bytes::from_static(b"b"), Bytes::from_static(b"2")),
+                    (Bytes::from_static(b"c"), Bytes::from_static(b"3")),
+                ],
+            )
+            .unwrap();
+        let (lote, cursor) = store.hscan(b"h", 0, 2, None).unwrap();
+        assert_eq!(lote.len(), 2);
+        assert_eq!(cursor, 2);
+        let (resto, fin) = store.hscan(b"h", cursor, 2, None).unwrap();
+        assert_eq!(resto.len(), 1);
+        assert_eq!(fin, 0);
+        // Un cursor fuera de rango termina la iteracion.
+        let (vacio, fin) = store.hscan(b"h", 99, 2, None).unwrap();
+        assert!(vacio.is_empty());
+        assert_eq!(fin, 0);
+    }
+
+    #[test]
+    fn hscan_filtra_los_campos_con_match() {
+        let (_clock, store) = store_manual();
+        store
+            .hset(
+                b"h",
+                &[
+                    (Bytes::from_static(b"a:1"), Bytes::from_static(b"1")),
+                    (Bytes::from_static(b"b:1"), Bytes::from_static(b"2")),
+                ],
+            )
+            .unwrap();
+        let (lote, cursor) = store
+            .hscan(b"h", 0, 10, Some(&Pattern::new(b"a:*")))
+            .unwrap();
+        assert_eq!(lote.len(), 1);
+        assert_eq!(lote[0].0, Bytes::from_static(b"a:1"));
+        assert_eq!(cursor, 0);
+    }
+
+    #[test]
+    fn el_hash_participa_del_keyspace() {
+        let (_clock, store) = store_manual();
+        store.hset(b"h", &hash_de_ejemplo()).unwrap();
+        assert!(store.exists(b"h"));
+        assert_eq!(store.value_type(b"h"), Some("hash"));
+        assert_eq!(store.len(), 1);
+        assert_eq!(store.keys(None), vec![Bytes::from_static(b"h")]);
+        // DEL se lleva la clave entera, con todos sus campos.
+        assert!(store.del(b"h"));
+        assert!(!store.exists(b"h"));
+        assert_eq!(store.len(), 0);
+    }
+
+    #[test]
+    fn el_hash_expira_como_cualquier_clave() {
+        let (clock, store) = store_manual();
+        store.hset(b"h", &hash_de_ejemplo()).unwrap();
+        assert!(store.expire(b"h", Duration::from_secs(60)));
+        assert!(matches!(store.ttl(b"h"), Ttl::ExpiresIn(_)));
+        clock.advance(Duration::from_secs(61));
+        assert!(!store.exists(b"h"));
+        assert_eq!(store.hget(b"h", b"f1").unwrap(), None);
+    }
+
+    #[test]
+    fn los_comandos_de_string_rechazan_un_hash() {
+        let (_clock, store) = store_manual();
+        store.hset(b"h", &hash_de_ejemplo()).unwrap();
+        assert!(matches!(
+            store.append(b"h", b"x"),
+            Err(EmberError::WrongType)
+        ));
+        assert!(matches!(store.str_len(b"h"), Err(EmberError::WrongType)));
+        assert!(matches!(
+            store.get_range(b"h", 0, 1),
+            Err(EmberError::WrongType)
+        ));
+        assert!(matches!(
+            store.get_set(b"h", Bytes::from_static(b"x")),
+            Err(EmberError::WrongType)
+        ));
+        assert!(matches!(store.get_del(b"h"), Err(EmberError::WrongType)));
+        assert!(matches!(
+            store.get_ex(b"h", None, false),
+            Err(EmberError::WrongType)
+        ));
+        assert!(matches!(
+            store.set_with(
+                Bytes::from_static(b"h"),
+                Bytes::from_static(b"x"),
+                None,
+                SetOptions::default()
+            ),
+            Err(EmberError::WrongType)
+        ));
+        assert!(matches!(store.incr_by(b"h", 1), Err(EmberError::WrongType)));
+        // GET no puede expresar el error: devuelve el valor vacio.
+        assert_eq!(store.get(b"h"), None);
+        // `leer` si distingue el caso y por ahi decide el comando.
+        assert!(matches!(store.leer(b"h"), Lectura::Hash));
+    }
+
+    #[test]
+    fn get_many_rechaza_un_hash() {
+        let (_clock, store) = store_manual();
+        store.hset(b"h", &hash_de_ejemplo()).unwrap();
+        assert!(matches!(
+            store.get_many(&[Bytes::from_static(b"h")]),
+            Err(EmberError::WrongType)
+        ));
     }
 }

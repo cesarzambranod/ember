@@ -686,3 +686,172 @@ async fn los_errores_de_los_comandos_nuevos_no_cierran_la_conexion() {
 
     token.cancel();
 }
+
+// ------------------------------------------------------- H18: los hashes
+
+#[tokio::test]
+async fn el_ciclo_de_un_hash_sobre_tcp() {
+    let (direccion, token) = servidor().await;
+    let mut cliente = Cliente::conectar(direccion).await;
+
+    // HSET crea el hash y devuelve la cantidad de campos nuevos.
+    assert_eq!(
+        cliente
+            .ejecutar(&["HSET", "h", "f1", "v1", "f2", "v2"])
+            .await,
+        respuesta(":2~")
+    );
+    // Sobrescribir un campo que ya existe no cuenta como campo nuevo.
+    assert_eq!(
+        cliente.ejecutar(&["HSET", "h", "f1", "otro"]).await,
+        respuesta(":0~")
+    );
+
+    // HGET lee un campo; un campo que no existe es nil.
+    assert_eq!(
+        cliente.ejecutar(&["HGET", "h", "f1"]).await,
+        respuesta("$4~otro~")
+    );
+    assert_eq!(
+        cliente.ejecutar(&["HGET", "h", "no"]).await,
+        respuesta("$-1~")
+    );
+
+    // HMGET devuelve los campos en el orden pedido.
+    assert_eq!(
+        cliente.ejecutar(&["HMGET", "h", "f2", "no"]).await,
+        respuesta("*2~$2~v2~$-1~")
+    );
+
+    // HLEN, HEXISTS y HSTRLEN.
+    assert_eq!(cliente.ejecutar(&["HLEN", "h"]).await, respuesta(":2~"));
+    assert_eq!(
+        cliente.ejecutar(&["HEXISTS", "h", "f1"]).await,
+        respuesta(":1~")
+    );
+    assert_eq!(
+        cliente.ejecutar(&["HSTRLEN", "h", "f1"]).await,
+        respuesta(":4~")
+    );
+
+    // HKEYS, HVALS y HGETALL devuelven los campos ordenados.
+    assert_eq!(
+        cliente.ejecutar(&["HKEYS", "h"]).await,
+        respuesta("*2~$2~f1~$2~f2~")
+    );
+    assert_eq!(
+        cliente.ejecutar(&["HVALS", "h"]).await,
+        respuesta("*2~$4~otro~$2~v2~")
+    );
+    assert_eq!(
+        cliente.ejecutar(&["HGETALL", "h"]).await,
+        respuesta("*4~$2~f1~$4~otro~$2~f2~$2~v2~")
+    );
+
+    // HMSET responde OK y HSETNX no pisa un campo que ya existe.
+    assert_eq!(
+        cliente.ejecutar(&["HMSET", "h2", "a", "1"]).await,
+        respuesta("+OK~")
+    );
+    assert_eq!(
+        cliente.ejecutar(&["HSETNX", "h2", "a", "2"]).await,
+        respuesta(":0~")
+    );
+
+    // HINCRBY mueve el contador del campo.
+    assert_eq!(
+        cliente.ejecutar(&["HINCRBY", "h2", "n", "5"]).await,
+        respuesta(":5~")
+    );
+    assert_eq!(
+        cliente.ejecutar(&["HINCRBY", "h2", "n", "-2"]).await,
+        respuesta(":3~")
+    );
+
+    // HDEL borra campos; con el ultimo, la clave se va del keyspace.
+    assert_eq!(
+        cliente.ejecutar(&["HDEL", "h", "f1"]).await,
+        respuesta(":1~")
+    );
+    assert_eq!(cliente.ejecutar(&["EXISTS", "h"]).await, respuesta(":1~"));
+    assert_eq!(
+        cliente.ejecutar(&["HDEL", "h", "f2"]).await,
+        respuesta(":1~")
+    );
+    assert_eq!(cliente.ejecutar(&["EXISTS", "h"]).await, respuesta(":0~"));
+
+    token.cancel();
+}
+
+#[tokio::test]
+async fn el_wrongtype_llega_al_cliente_sobre_tcp() {
+    let (direccion, token) = servidor().await;
+    let mut cliente = Cliente::conectar(direccion).await;
+
+    cliente.ejecutar(&["HSET", "h", "f1", "v1"]).await;
+    assert_eq!(
+        cliente.ejecutar(&["GET", "h"]).await,
+        respuesta("-WRONGTYPE Operation against a key holding the wrong kind of value~")
+    );
+    assert_eq!(
+        cliente.ejecutar(&["APPEND", "h", "x"]).await,
+        respuesta("-WRONGTYPE Operation against a key holding the wrong kind of value~")
+    );
+    // La conexion sigue viva.
+    assert_eq!(cliente.ejecutar(&["PING"]).await, respuesta("+PONG~"));
+
+    token.cancel();
+}
+
+#[tokio::test]
+async fn el_hash_participa_del_keyspace_sobre_tcp() {
+    let (direccion, token) = servidor().await;
+    let mut cliente = Cliente::conectar(direccion).await;
+
+    cliente.ejecutar(&["HSET", "h", "f1", "v1"]).await;
+    assert_eq!(cliente.ejecutar(&["EXISTS", "h"]).await, respuesta(":1~"));
+    assert_eq!(cliente.ejecutar(&["TYPE", "h"]).await, respuesta("+hash~"));
+    assert_eq!(cliente.ejecutar(&["DBSIZE"]).await, respuesta(":1~"));
+    assert_eq!(
+        cliente.ejecutar(&["KEYS", "*"]).await,
+        respuesta("*1~$1~h~")
+    );
+    // El TTL de un hash es el de su clave.
+    assert_eq!(
+        cliente.ejecutar(&["EXPIRE", "h", "60"]).await,
+        respuesta(":1~")
+    );
+    assert_eq!(cliente.ejecutar(&["TTL", "h"]).await, respuesta(":60~"));
+    // DEL se lleva la clave entera, con todos sus campos.
+    assert_eq!(cliente.ejecutar(&["DEL", "h"]).await, respuesta(":1~"));
+    assert_eq!(cliente.ejecutar(&["DBSIZE"]).await, respuesta(":0~"));
+
+    token.cancel();
+}
+
+#[tokio::test]
+async fn hscan_recorre_los_campos_sobre_tcp() {
+    let (direccion, token) = servidor().await;
+    let mut cliente = Cliente::conectar(direccion).await;
+
+    cliente
+        .ejecutar(&["HSET", "h", "a", "1", "b", "2", "c", "3"])
+        .await;
+    // COUNT 2 devuelve dos campos y deja el cursor en la posicion siguiente.
+    assert_eq!(
+        cliente.ejecutar(&["HSCAN", "h", "0", "COUNT", "2"]).await,
+        respuesta("*2~$1~2~*4~$1~a~$1~1~$1~b~$1~2~")
+    );
+    // El cursor reanuda donde quedo.
+    assert_eq!(
+        cliente.ejecutar(&["HSCAN", "h", "2", "COUNT", "2"]).await,
+        respuesta("*2~$1~0~*2~$1~c~$1~3~")
+    );
+    // MATCH filtra los campos.
+    assert_eq!(
+        cliente.ejecutar(&["HSCAN", "h", "0", "MATCH", "a"]).await,
+        respuesta("*2~$1~0~*2~$1~a~$1~1~")
+    );
+
+    token.cancel();
+}
