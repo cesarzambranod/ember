@@ -8,10 +8,12 @@ con `tokio`.
 - **TTL**: expiración perezosa en el acceso + barrido activo acotado en segundo plano.
 - **Contadores**: `INCR`/`DECR` atómicos, sin Lost Update.
 - **Ciclo de vida**: apagado ordenado con `Ctrl+C` o `SIGTERM`.
+- **Camino pipelined**: `TCP_NODELAY` en cada conexión aceptada, las respuestas del lote se
+  escriben **una sola vez** y el parser reutiliza el vector de argumentos de la conexión.
 
-**Estado:** v0.3.0 publicado — 50 comandos, 404 tests. El crate esta en
+**Estado:** v0.3.0 publicado — 50 comandos, 411 tests. El crate esta en
 [crates.io](https://crates.io/crates/ember-cache) con el nombre `ember-cache`.
-En `develop`: a la altura del release — H16, H17 y H18 ya estan publicadas.
+En `develop`: H26 (el camino pipelined) ya esta publicada; H16, H17 y H18 salieron en v0.3.0.
 
 **Comparativa con Redis:** [benchmarks y brecha de comandos](BENCHMARKS.md).
 
@@ -346,6 +348,8 @@ main.rs       config (CLI > env > defaults) · bind · apagado ordenado
   siendo monotónicos.
 - **L-14**: `HGETALL`, `HKEYS`, `HVALS` y `HSCAN` ordenan los campos del hash: `O(n log n)`
   por llamada, con `n` la cantidad de campos.
+- **L-15**: cada respuesta se serializa en un `Bytes` propio: hay una alocación por comando en el
+  camino de escritura.
 
 La lista completa, con severidad y plan para cada punto, está en el paquete de spec local:
 `specs/design.md` § 11. Ese directorio **no se versiona**: es documentación de trabajo del MVP.
@@ -360,11 +364,11 @@ cargo test --doc
 cargo doc --no-deps
 ```
 
-La suite cubre los tests unitarios del store y de los comandos, las tres suites de integración
-(`tests/resp_protocol.rs`, `tests/tcp_integration.rs`, `tests/graceful_shutdown.rs`) y un
-barrido de invariantes (`tests/invariants.rs`) que comprueba de forma estructural que no haya
-`unwrap` en runtime, ni lock global, ni `await` dentro de una sección crítica, ni dependencias
-de más.
+La suite cubre los tests unitarios del store, de los comandos y del protocolo, las suites de
+integración (`tests/resp_protocol.rs`, `tests/tcp_integration.rs`, `tests/pipelining.rs`,
+`tests/graceful_shutdown.rs`, `tests/cli.rs`) y un barrido de invariantes
+(`tests/invariants.rs`) que comprueba de forma estructural que no haya `unwrap` en runtime, ni
+lock global, ni `await` dentro de una sección crítica, ni dependencias de más.
 
 ## Changelog
 

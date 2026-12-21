@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use thiserror::Error;
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
 
@@ -79,6 +79,9 @@ impl Server {
                 aceptado = listener.accept() => {
                     match aceptado {
                         Ok((socket, _)) => {
+                            // Sin Nagle: la respuesta sale en cuanto esta lista
+                            // (RF-06.17, D-19).
+                            let _ = activar_nodelay(&socket);
                             let store = Arc::clone(&store);
                             let token = token.clone();
                             tareas.spawn(async move {
@@ -136,4 +139,37 @@ pub async fn bind(config: &Config, token: CancellationToken) -> Result<Server, S
         direccion,
         sweepers,
     })
+}
+
+/// Activa `TCP_NODELAY` en el socket aceptado.
+///
+/// Sin esta opcion el servidor aplica el algoritmo de Nagle: la respuesta
+/// espera el ACK diferido del cliente y el pipelining se hunde (RF-06.17,
+/// D-19). Redis hace lo mismo en cada conexion aceptada.
+fn activar_nodelay(socket: &TcpStream) -> io::Result<()> {
+    socket.set_nodelay(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::{TcpListener, TcpStream};
+
+    /// El socket aceptado usa `TCP_NODELAY`: sin el, Nagle retrasa la
+    /// respuesta hasta el ACK diferido del cliente (RF-06.17, D-19).
+    #[tokio::test]
+    async fn el_socket_aceptado_usa_tcp_nodelay() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let direccion = listener.local_addr().unwrap();
+        let _cliente = TcpStream::connect(direccion).await.unwrap();
+        let (socket, _) = listener.accept().await.unwrap();
+
+        // Por defecto, Nagle esta activo.
+        assert!(!socket.nodelay().unwrap());
+        activar_nodelay(&socket).unwrap();
+        assert!(
+            socket.nodelay().unwrap(),
+            "el socket aceptado deberia usar TCP_NODELAY (RF-06.17)"
+        );
+    }
 }
