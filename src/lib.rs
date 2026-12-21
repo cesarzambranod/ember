@@ -8,6 +8,7 @@
 //!   iteración del keyspace.
 //! - `commands`: enum de comandos, parsing de aridad/opciones y ejecución.
 //! - `pattern`: matcher de patrones glob con la sintaxis de Redis.
+//! - `reloj`: reloj de pared, el único módulo que lee la hora del sistema.
 //!
 //! Las decisiones de diseño están en el documento local `specs/design.md`.
 
@@ -23,6 +24,7 @@ pub mod config;
 pub mod error;
 pub mod pattern;
 pub mod protocol;
+pub mod reloj;
 pub mod server;
 pub mod store;
 

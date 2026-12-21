@@ -127,13 +127,32 @@ fn el_codigo_de_runtime_no_usa_unwrap_expect_ni_panic() {
 // --------------------------------------------------- RNF-02.4 tiempo monotónico
 
 #[test]
-fn el_codigo_no_usa_system_time() {
+fn el_reloj_de_pared_esta_aislado() {
+    // RNF-02.4 (amendado en H17, desviacion #23): la expiracion es monotona
+    // (`Instant`), pero los comandos de TTL absoluto necesitan la hora del
+    // sistema. La excepcion es **una sola lectura**, aislada en `src/reloj.rs`:
+    // ningun otro modulo puede mencionar `SystemTime`, y este solo puede
+    // mencionarlo una vez (el `use`).
+    let modulo_reloj = raiz().join("src").join("reloj.rs");
+    assert!(
+        modulo_reloj.exists(),
+        "falta src/reloj.rs: el reloj de pared tiene que estar aislado"
+    );
     for ruta in fuentes() {
         let codigo = leer(&ruta);
         let runtime = runtime(&codigo);
+        if ruta == modulo_reloj {
+            // Una sola lectura del reloj de pared en todo el crate.
+            let lecturas = runtime.matches("SystemTime::now()").count();
+            assert!(
+                lecturas == 1,
+                "src/reloj.rs hace {lecturas} lecturas del reloj de pared: la excepcion es de una (RNF-02.4)"
+            );
+            continue;
+        }
         assert!(
             !runtime.contains("SystemTime"),
-            "{}({}) usa SystemTime (RNF-02.4)",
+            "{}({}) usa SystemTime: el reloj de pared vive solo en src/reloj.rs (RNF-02.4)",
             nombre(&ruta),
             ruta.display()
         );

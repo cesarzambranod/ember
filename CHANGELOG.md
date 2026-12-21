@@ -8,6 +8,13 @@ Registro de los cambios de Ember. El formato sigue
 
 ### Added
 
+- **H17 — Strings avanzados y TTL absoluto** ([#24](https://github.com/cesarzambranod/ember/pull/24)):
+  la familia de strings de Redis (`APPEND`, `STRLEN`, `GETRANGE`, `SETRANGE`, `GETSET`, `GETDEL`,
+  `GETEX`), la de copiar y renombrar (`COPY`, `RENAME`, `RENAMENX`) y la de TTL absoluto
+  (`EXPIREAT`, `PEXPIREAT`, `PEXPIRE`, `EXPIRETIME`, `PEXPIRETIME`), con la semántica exacta de
+  Redis. El TTL absoluto habla en instantes Unix, así que la conversión vive aislada en el
+  módulo nuevo `src/reloj.rs`: la expiración sigue siendo monotónica y ese módulo es el único
+  que lee la hora del sistema.
 - **H16 — Iteración del keyspace: `SCAN`, `KEYS` y `RANDOMKEY`, y órdenes inline** ([#23](https://github.com/cesarzambranod/ember/pull/23)):
   `SCAN` con cursor opaco, `MATCH` y `COUNT`; `KEYS` con patrón glob; y `RANDOMKEY`, que
   sortea una clave uniforme del keyspace con un generador propio (sin dependencias nuevas).
@@ -20,6 +27,8 @@ Registro de los cambios de Ember. El formato sigue
 
 - Un prefijo que no sea `*` ya no es un error de protocolo: es una orden inline. Un array RESP
   malformado sigue siéndolo.
+- El barrido de invariantes ahora exige que el reloj de pared (`SystemTime`) aparezca **solo** en
+  `src/reloj.rs`, y con una única lectura: la excepción es más estrecha que antes.
 
 ## 0.2.0 - 2026-12-20
 

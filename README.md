@@ -11,7 +11,7 @@ con `tokio`.
 
 **Estado:** v0.2.0 publicado — 18 comandos, 240 tests. El crate esta en
 [crates.io](https://crates.io/crates/ember-cache) con el nombre `ember-cache`.
-En `develop`: iteración del keyspace (H16) — 21 comandos, 299 tests.
+En `develop`: strings avanzados y TTL absoluto (H17) — 36 comandos, 368 tests.
 
 **Comparativa con Redis:** [benchmarks y brecha de comandos](BENCHMARKS.md).
 
@@ -140,6 +140,21 @@ operador, y por eso el default no cambia.
 | `SCAN <cursor> [MATCH <patrón>] [COUNT <n>]` | array | Cursor (bulk string) y lote de claves; `COUNT` es una pista (10 por defecto). |
 | `KEYS <patrón>` | array | Todas las claves que casan con el patrón. O(keyspace). |
 | `RANDOMKEY` | bulk string o `$-1` | Una clave al azar del keyspace; bulk nil si está vacío. |
+| `APPEND <clave> <valor>` | entero | Longitud del valor tras el apend; **conserva** el TTL. |
+| `STRLEN <clave>` | entero | Longitud del valor; `0` si la clave no existe. |
+| `GETRANGE <clave> <inicio> <fin>` | bulk string | Tramo del valor; los índices negativos cuentan desde el final. Una clave inexistente devuelve un bulk **vacío**. |
+| `SETRANGE <clave> <offset> <valor>` | entero | Escribe por tramos y rellena con bytes nulos; devuelve la longitud resultante. |
+| `GETSET <clave> <valor>` | bulk string o `$-1` | Devuelve el valor anterior y escribe el nuevo; **quita** el TTL. |
+| `GETDEL <clave>` | bulk string o `$-1` | Devuelve el valor y **borra** la clave. |
+| `GETEX <clave> [EX <s> \| PX <ms> \| PERSIST]` | bulk string o `$-1` | Lee el valor y ajusta el TTL; `PERSIST` lo quita. |
+| `COPY <origen> <destino> [REPLACE]` | `:1` / `:0` | Copia el valor y el TTL; `REPLACE` sobrescribe el destino. |
+| `RENAME <origen> <destino>` | `+OK` | Traslada el valor y el TTL; sobrescribe el destino. |
+| `RENAMENX <origen> <destino>` | `:1` / `:0` | Renombra solo si el destino no existe. |
+| `EXPIREAT <clave> <segundos-unix>` | `:1` / `:0` | TTL **absoluto** en segundos Unix; un instante pasado borra la clave. |
+| `PEXPIREAT <clave> <milisegundos-unix>` | `:1` / `:0` | TTL absoluto en milisegundos Unix. |
+| `PEXPIRE <clave> <milisegundos>` | `:1` / `:0` | TTL relativo en milisegundos; con `≤ 0` borra la clave. |
+| `EXPIRETIME <clave>` | entero | Instante de expiración en segundos Unix; `-1` sin TTL, `-2` inexistente. |
+| `PEXPIRETIME <clave>` | entero | Instante de expiración en milisegundos Unix; mismos sentinelas. |
 
 `EX` y `PX` juntos son un error de sintaxis, y `NX` y `XX` también son excluyentes
 entre sí. Como en Redis, un `SET` con argumentos de más o con una opción sin valor responde
@@ -149,6 +164,16 @@ entre sí. Como en Redis, un `SET` con argumentos de más o con una opción sin 
 `INCR`/`DECR` (y `INCRBY`/`DECRBY`) sobre un valor que no es un entero devuelven
 `-ERR value is not an integer or out of range`, y un desborde del rango de `i64` devuelve
 `-ERR increment or decrement would overflow`; en ambos casos la clave no se modifica.
+
+El **TTL absoluto** (`EXPIREAT`, `PEXPIREAT`, `EXPIRETIME`, `PEXPIRETIME`) habla en instantes
+Unix. Ember sigue expirando con un reloj **monotónico**: la conversión vive aislada en
+`src/reloj.rs`, el único módulo del crate que lee la hora del sistema, y el barrido de
+invariantes lo verifica (RNF-02.4).
+
+`COPY` y `RENAME` tocan dos claves que pueden estar en shards distintos: son atómicos dentro de
+un shard y **no** entre shards (L-1), como `DEL`/`EXISTS` multi-clave. `RENAME` de una clave
+inexistente responde `-ERR no such key`, y `COPY` con origen y destino iguales responde
+`-ERR source and destination objects are the same`.
 
 ## Ejemplos
 
@@ -262,6 +287,7 @@ main.rs       config (CLI > env > defaults) · bind · apagado ordenado
   ├── commands.rs  enum Command · parse_command · execute_command
   ├── store.rs     N shards · TTL · contadores atómicos · reloj inyectable
   ├── protocol.rs  framing incremental y encoders de respuesta
+  ├── reloj.rs     reloj de pared (la única lectura de `SystemTime` del crate)
   └── error.rs     taxonomía de errores
 ```
 
@@ -271,6 +297,8 @@ main.rs       config (CLI > env > defaults) · bind · apagado ordenado
   shard y un presupuesto acotado de inspecciones por tick.
 - **Reloj inyectable**: el store recibe un `Clock`; en producción es el reloj del sistema y en los
   tests uno manual, así los tiempos de expiración son deterministas y no dependen de `sleep`.
+  La expiración es siempre **monotónica**; el reloj de pared (`src/reloj.rs`) solo convierte los
+  instantes absolutos que pide el TTL absoluto.
 - **Contadores**: leer, parsear y escribir ocurren bajo el mismo lock del shard, con
   `checked_add`/`checked_sub`: dos incrementos concurrentes no se pierden.
 - **Protocolo**: el parser es incremental; un frame incompleto no descarta ni un byte del buffer.
@@ -287,6 +315,9 @@ main.rs       config (CLI > env > defaults) · bind · apagado ordenado
   timeout de lectura.
 - **L-11**: `SCAN` ordena las claves de cada shard en cada llamada: `O(m log m)` por shard.
 - **L-12**: `KEYS` es O(keyspace) y devuelve el keyspace entero: no se recomienda en producción.
+- **L-13**: el TTL absoluto se traduce con la hora del sistema: un `EXPIREAT` calculado por el
+  cliente puede quedar desfasado si el reloj del sistema se mueve. Los TTL ya fijados siguen
+  siendo monotónicos.
 
 La lista completa, con severidad y plan para cada punto, está en el paquete de spec local:
 `specs/design.md` § 11. Ese directorio **no se versiona**: es documentación de trabajo del MVP.
