@@ -15,6 +15,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
 
+use crate::auth::Credencial;
 use crate::config::Config;
 use crate::handle_client;
 use crate::store::EmberStore;
@@ -47,6 +48,8 @@ pub enum ServerError {
 pub struct Server {
     listener: TcpListener,
     store: Arc<EmberStore>,
+    /// La credencial que comparten las conexiones (D-22).
+    credencial: Arc<Credencial>,
     direccion: SocketAddr,
     sweepers: Vec<JoinHandle<()>>,
 }
@@ -66,6 +69,7 @@ impl Server {
         let Server {
             listener,
             store,
+            credencial,
             direccion: _,
             sweepers,
         } = self;
@@ -83,10 +87,11 @@ impl Server {
                             // (RF-06.17, D-19).
                             let _ = activar_nodelay(&socket);
                             let store = Arc::clone(&store);
+                            let credencial = Arc::clone(&credencial);
                             let token = token.clone();
                             tareas.spawn(async move {
                                 // El error de una conexión no tumba al servidor.
-                                let _ = handle_client(socket, store, token).await;
+                                let _ = handle_client(socket, store, credencial, token).await;
                             });
                         }
                         Err(err) => {
@@ -122,6 +127,9 @@ impl Server {
 /// puerto 0 de la configuración pide un puerto efímero al sistema (RNF-03.2).
 pub async fn bind(config: &Config, token: CancellationToken) -> Result<Server, ServerError> {
     let store = Arc::new(EmberStore::new(config.shards));
+    // La credencial es del servidor: la comparten todas las conexiones
+    // (RF-06.21, D-22).
+    let credencial = Arc::new(Credencial::new(config.requirepass.clone()));
     let sweepers = store.start_active_expiration(
         Duration::from_millis(config.sweep_interval_ms),
         token.clone(),
@@ -136,6 +144,7 @@ pub async fn bind(config: &Config, token: CancellationToken) -> Result<Server, S
     Ok(Server {
         listener,
         store,
+        credencial,
         direccion,
         sweepers,
     })

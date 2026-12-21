@@ -10,10 +10,13 @@ con `tokio`.
 - **Ciclo de vida**: apagado ordenado con `Ctrl+C` o `SIGTERM`.
 - **Camino pipelined**: `TCP_NODELAY` en cada conexión aceptada, las respuestas del lote se
   escriben **una sola vez** y el parser reutiliza el vector de argumentos de la conexión.
+- **Autenticación**: `requirepass` por CLI o entorno; sin autenticar, el servidor responde
+  `-NOAUTH` y no ejecuta el comando.
 
-**Estado:** v0.3.0 publicado — 50 comandos, 411 tests. El crate esta en
+**Estado:** v0.3.0 publicado — 51 comandos, 436 tests. El crate esta en
 [crates.io](https://crates.io/crates/ember-cache) con el nombre `ember-cache`.
-En `develop`: H26 (el camino pipelined) ya esta publicada; H16, H17 y H18 salieron en v0.3.0.
+En `develop`: H22 (la autenticación) y H26 (el camino pipelined) ya estan publicadas; H16,
+H17 y H18 salieron en v0.3.0.
 
 **Comparativa con Redis:** [benchmarks y brecha de comandos](BENCHMARKS.md).
 
@@ -90,7 +93,7 @@ docker run --rm -p 6379:6379 ember
 ```
 
 La imagen corre como usuario sin privilegios y expone solo el puerto del servidor. Como no hay
-`AUTH` ni cifrado (L-7), no la publiques en una red sin firewall.
+cifrado (L-7), no la publiques en una red sin firewall.
 
 ## Configuración
 
@@ -102,14 +105,22 @@ La precedencia es **CLI > variable de entorno > default**.
 | `--bind <ip>` | `EMBER_BIND` | `127.0.0.1` | IP literal (IPv4 o IPv6) |
 | `-s`, `--shards <cantidad>` | `EMBER_SHARDS` | `16` | `>= 1` |
 | `--sweep-interval-ms <ms>` | `EMBER_SWEEP_INTERVAL_MS` | `100` | `>= 1` |
+| `--requirepass <clave>` | `EMBER_REQUIREPASS` | — | contraseña que exigen las conexiones |
 | `-h`, `--help` | — | — | imprime el uso y sale con `0` |
 
 Se aceptan `--flag valor` y `--flag=valor`. Un flag desconocido, un valor faltante o un valor
 fuera de rango se reportan por `stderr` y el proceso sale con código **2**, sin abrir el listener.
 
 El bind por defecto es **loopback**: el servicio no queda expuesto a la red. `--bind 0.0.0.0` lo
-expone a todas las interfaces **sin autenticación ni cifrado** (L-7): es una decisión explícita del
-operador, y por eso el default no cambia.
+expone a todas las interfaces **sin cifrado** (L-7): es una decisión explícita del operador, y por
+eso el default no cambia. Con `--requirepass`, las conexiones tienen que autenticarse antes de
+tocar el keyspace: sin autenticar, el servidor responde `-NOAUTH Authentication required.` y el
+comando no se ejecuta.
+
+La contraseña se compara sin el camino rápido del `==`, el `Debug` de la configuración la redacta
+y ningún mensaje de error la incluye. La comparación delega en `EMBER_REQUIREPASS` cuando el
+flag no está: es el mismo nombre para el servidor (la contraseña que exige) y para el cliente (la
+contraseña que envía).
 
 ## Comandos soportados
 
@@ -171,6 +182,7 @@ operador, y por eso el default no cambia.
 | `HGETALL <clave>` | array | Campo y valor alternados, **ordenados por bytes**. |
 | `HINCRBY <clave> <campo> <delta>` | entero | Incrementa el contador del campo; lo crea si no existe. |
 | `HSCAN <clave> <cursor> [MATCH <patrón>] [COUNT <n>]` | array | Cursor (bulk string) y lote de campos; `COUNT` es una pista (10 por defecto). |
+| `AUTH <contraseña>` | `+OK` / `-ERR invalid password` | Autentica la conexión; solo hace falta si el servidor exige contraseña. |
 
 `EX` y `PX` juntos son un error de sintaxis, y `NX` y `XX` también son excluyentes
 entre sí. Como en Redis, un `SET` con argumentos de más o con una opción sin valor responde
@@ -180,7 +192,8 @@ entre sí. Como en Redis, un `SET` con argumentos de más o con una opción sin 
 Un **hash** es un mapa de campo a valor. La clave del keyspace puede ser un string o un
 hash, nunca las dos cosas: si un comando de string o de contador se encuentra con un hash,
 responde `-WRONGTYPE Operation against a key holding the wrong kind of value` y el hash
-queda intacto. Es el único error de Ember con un código propio; el resto usa `-ERR`.
+queda intacto. Es uno de los dos errores de Ember con un código propio (`WRONGTYPE` y
+`NOAUTH`); el resto usa `-ERR`.
 
 `HSET` devuelve la cantidad de campos **nuevos** y `HMSET` devuelve `+OK`. `HGETALL`,
 `HKEYS`, `HVALS` y `HSCAN` devuelven los campos **ordenados por bytes**: la respuesta es
@@ -337,8 +350,9 @@ main.rs       config (CLI > env > defaults) · bind · apagado ordenado
 - **L-4**: **no hay límite de memoria ni eviction**: un `SET` grande nunca se rechaza y el store
   crece hasta quedarse sin memoria.
 - **L-5**: no hay persistencia: al reiniciar se pierde todo.
-- **L-7**: no hay `AUTH` ni TLS; el bind es loopback por defecto, pero `--bind` puede exponer el
-  servicio a la red sin cifrado.
+- **L-7**: no hay **TLS**: el bind es loopback por defecto, pero `--bind` puede exponer el servicio
+  a la red sin cifrado. H22 cierra la autenticación (`requirepass`); el cifrado en tránsito queda
+  pendiente.
 - **L-9**: un cliente lento acota su propia conexión (buffer de salida), pero el socket no tiene
   timeout de lectura.
 - **L-11**: `SCAN` ordena las claves de cada shard en cada llamada: `O(m log m)` por shard.
@@ -366,7 +380,7 @@ cargo doc --no-deps
 
 La suite cubre los tests unitarios del store, de los comandos y del protocolo, las suites de
 integración (`tests/resp_protocol.rs`, `tests/tcp_integration.rs`, `tests/pipelining.rs`,
-`tests/graceful_shutdown.rs`, `tests/cli.rs`) y un barrido de invariantes
+`tests/auth.rs`, `tests/graceful_shutdown.rs`, `tests/cli.rs`) y un barrido de invariantes
 (`tests/invariants.rs`) que comprueba de forma estructural que no haya `unwrap` en runtime, ni
 lock global, ni `await` dentro de una sección crítica, ni dependencias de más.
 

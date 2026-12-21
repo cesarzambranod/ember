@@ -267,7 +267,8 @@ async fn una_linea_inline_en_blanco_no_produce_respuesta() {
 async fn un_error_de_io_cierra_la_conexion_sin_panic() {
     let store = Arc::new(EmberStore::new(4));
     let token = tokio_util::sync::CancellationToken::new();
-    let resultado = ember::handle_client(StreamRoto, store, token).await;
+    let credencial = Arc::new(ember::auth::Credencial::new(None));
+    let resultado = ember::handle_client(StreamRoto, store, credencial, token).await;
     // El error de I/O se propaga como error de Ember, nunca como panic (RNF-02.2).
     assert!(matches!(resultado, Err(EmberError::Io(_))));
 }

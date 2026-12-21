@@ -36,6 +36,12 @@ pub const ENV_SHARDS: &str = "EMBER_SHARDS";
 /// Variable de entorno del intervalo del barrido.
 pub const ENV_SWEEP_INTERVAL_MS: &str = "EMBER_SWEEP_INTERVAL_MS";
 
+/// Variable de entorno de la contrasena que exigen las conexiones.
+///
+/// Sin esta variable —y sin el flag `--requirepass`— el servidor no exige
+/// autenticacion (RF-06.21).
+pub const ENV_REQUIREPASS: &str = "EMBER_REQUIREPASS";
+
 /// Texto de uso del programa.
 pub const USAGE: &str = "\
 ember — motor de caché y base de datos clave-valor en memoria
@@ -47,13 +53,17 @@ Opciones:
       --bind <ip>              Dirección de escucha (default: 127.0.0.1)
   -s, --shards <cantidad>     Cantidad de shards del store (default: 16)
       --sweep-interval-ms <ms> Intervalo del barrido de expiración (default: 100)
+      --requirepass <clave>   Contraseña que exigen las conexiones (sin clave: no se exige)
   -h, --help                  Imprime esta ayuda y termina
 
 Variables de entorno (respaldo de la CLI):
-  EMBER_PORT, EMBER_BIND, EMBER_SHARDS, EMBER_SWEEP_INTERVAL_MS";
+  EMBER_PORT, EMBER_BIND, EMBER_SHARDS, EMBER_SWEEP_INTERVAL_MS, EMBER_REQUIREPASS";
 
 /// La configuración efectiva del proceso.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// El `Debug` es **manual**: la contraseña se redacta, para que imprimir la
+/// configuración no la filtre (RF-06.26).
+#[derive(Clone, PartialEq, Eq)]
 pub struct Config {
     /// Dirección de escucha.
     ///
@@ -71,6 +81,26 @@ pub struct Config {
     pub shards: usize,
     /// Intervalo del barrido de expiración, en milisegundos.
     pub sweep_interval_ms: u64,
+    /// La contraseña que exigen las conexiones, si hay alguna.
+    ///
+    /// Sin contraseña, el servidor no exige autenticación (RF-06.21).
+    pub requirepass: Option<String>,
+}
+
+/// El `Debug` de la configuración redacta la contraseña (RF-06.26).
+impl std::fmt::Debug for Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Config")
+            .field("bind", &self.bind)
+            .field("port", &self.port)
+            .field("shards", &self.shards)
+            .field("sweep_interval_ms", &self.sweep_interval_ms)
+            .field(
+                "requirepass",
+                &self.requirepass.as_ref().map(|_| "<redactada>"),
+            )
+            .finish()
+    }
 }
 
 impl Default for Config {
@@ -80,6 +110,7 @@ impl Default for Config {
             port: DEFAULT_PORT,
             shards: DEFAULT_SHARDS,
             sweep_interval_ms: DEFAULT_SWEEP_INTERVAL_MS,
+            requirepass: None,
         }
     }
 }
@@ -95,6 +126,8 @@ pub struct CliArgs {
     pub shards: Option<usize>,
     /// Intervalo pedido por la CLI, si se dio.
     pub sweep_interval_ms: Option<u64>,
+    /// Contraseña pedida por la CLI, si se dio.
+    pub requirepass: Option<String>,
     /// Se pidió la ayuda.
     pub help: bool,
 }
@@ -107,6 +140,7 @@ impl CliArgs {
             "-p" | "--port" => self.port = Some(parse_port(valor, flag)?),
             "-s" | "--shards" => self.shards = Some(parse_shards(valor, flag)?),
             "--sweep-interval-ms" => self.sweep_interval_ms = Some(parse_interval(valor, flag)?),
+            "--requirepass" => self.requirepass = Some(valor.to_string()),
             "-h" | "--help" => self.help = true,
             otro => return Err(ConfigError::UnknownFlag(otro.to_string())),
         }
@@ -212,6 +246,12 @@ where
                     .ok_or_else(|| ConfigError::MissingValue("--sweep-interval-ms".to_string()))?;
                 cli.sweep_interval_ms = Some(parse_interval(&valor, "--sweep-interval-ms")?);
             }
+            "--requirepass" => {
+                let valor = args
+                    .next()
+                    .ok_or_else(|| ConfigError::MissingValue("--requirepass".to_string()))?;
+                cli.requirepass = Some(valor);
+            }
             otro => return Err(ConfigError::UnknownFlag(otro.to_string())),
         }
     }
@@ -253,12 +293,30 @@ pub fn resolve_config(cli: &CliArgs, env: &dyn EnvSource) -> Result<Config, Conf
             None => DEFAULT_SWEEP_INTERVAL_MS,
         },
     };
+    // La contrasena: CLI > entorno > default (RF-06.21). Una contrasena
+    // vacia equivale a no configurar ninguna.
+    let requirepass = match cli.requirepass.as_deref() {
+        Some(valor) => contrasena(Some(valor.to_string())),
+        None => match env.get(ENV_REQUIREPASS) {
+            Some(valor) => contrasena(Some(valor)),
+            None => None,
+        },
+    };
     Ok(Config {
         bind,
         port,
         shards,
         sweep_interval_ms,
+        requirepass,
     })
+}
+
+/// La contrasena efectiva: una contrasena vacia equivale a no tenerla.
+///
+/// Sin contrasena el servidor no exige autenticacion, y una contrasena vacia
+/// exigiria una contrasena vacia: es mejor no exigir nada (RF-06.21).
+fn contrasena(valor: Option<String>) -> Option<String> {
+    valor.filter(|clave| !clave.is_empty())
 }
 
 /// Parsea un puerto: un entero en `1..=65535` (RF-06.5).

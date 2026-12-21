@@ -22,6 +22,7 @@ use std::process::ExitCode;
 
 use args::{Args, Destino, USAGE};
 use client::{CliError, Cliente};
+use ember::config::ENV_REQUIREPASS;
 use ember::protocol::RespValue;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
@@ -61,6 +62,15 @@ async fn ejecutar(argv: &[String]) -> Result<ExitCode, CliError> {
     };
 
     let mut cliente = Cliente::conectar(&destino.host, destino.port).await?;
+    // Con contrasena, el cliente se autentica antes de la primera orden
+    // (RF-06.25).
+    if let Some(contrasena) = contrasena(&args) {
+        let (valor, _) = cliente.ejecutar(&["AUTH".to_string(), contrasena]).await?;
+        if let RespValue::Error(mensaje) = valor {
+            eprintln!("(error) {mensaje}");
+            return Ok(ExitCode::from(1));
+        }
+    }
     if args.pipe {
         return modo_pipe(&mut cliente).await;
     }
@@ -166,6 +176,17 @@ async fn escribir(datos: &[u8]) -> Result<(), CliError> {
     salida.write_all(datos).await?;
     salida.flush().await?;
     Ok(())
+}
+
+/// La contrasena con la que se autentica el cliente.
+///
+/// El flag gana sobre el entorno (RF-06.25); una contrasena vacia no
+/// autentica.
+fn contrasena(args: &Args) -> Option<String> {
+    args.requirepass
+        .clone()
+        .or_else(|| std::env::var(ENV_REQUIREPASS).ok())
+        .filter(|clave| !clave.is_empty())
 }
 
 /// El codigo de salida segun haya habido un error del servidor.

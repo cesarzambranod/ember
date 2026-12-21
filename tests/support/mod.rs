@@ -21,6 +21,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use bytes::BytesMut;
+use ember::auth::Credencial;
 use ember::config::{Config, EnvSource, DEFAULT_BIND};
 use ember::server::{self, ServerError};
 use ember::store::{Clock, EmberStore};
@@ -110,9 +111,24 @@ pub struct TestServer {
 impl TestServer {
     /// Levanta el servidor de pruebas con el store indicado.
     pub fn new(store: Arc<EmberStore>) -> TestServer {
+        TestServer::con_credencial(store, Credencial::new(None))
+    }
+
+    /// Levanta el servidor de pruebas con una contrasena.
+    pub fn con_contrasena(store: Arc<EmberStore>, contrasena: &str) -> TestServer {
+        TestServer::con_credencial(store, Credencial::new(Some(contrasena.to_string())))
+    }
+
+    /// Levanta el servidor de pruebas con la credencial indicada.
+    pub fn con_credencial(store: Arc<EmberStore>, credencial: Credencial) -> TestServer {
         let (cliente, servidor) = tokio::io::duplex(64 * 1024);
         let token = CancellationToken::new();
-        let tarea = tokio::spawn(handle_client(servidor, Arc::clone(&store), token.clone()));
+        let tarea = tokio::spawn(handle_client(
+            servidor,
+            Arc::clone(&store),
+            Arc::new(credencial),
+            token.clone(),
+        ));
         TestServer {
             stream: cliente,
             buf: BytesMut::new(),
@@ -282,11 +298,40 @@ pub async fn spawn_test_listener_en(
     CancellationToken,
     JoinHandle<Result<(), ServerError>>,
 ) {
+    spawn_test_listener_con_config(bind, shards, None).await
+}
+
+/// Levanta un servidor real de Ember que exige una contrasena.
+///
+/// El servidor exige autenticacion: una conexion sin autenticar recibe
+/// `-NOAUTH` (RF-06.22).
+pub async fn spawn_test_listener_con_contrasena(
+    shards: usize,
+    contrasena: &str,
+) -> (
+    SocketAddr,
+    CancellationToken,
+    JoinHandle<Result<(), ServerError>>,
+) {
+    spawn_test_listener_con_config(DEFAULT_BIND, shards, Some(contrasena.to_string())).await
+}
+
+/// Levanta un servidor real de Ember con la configuracion indicada.
+async fn spawn_test_listener_con_config(
+    bind: IpAddr,
+    shards: usize,
+    requirepass: Option<String>,
+) -> (
+    SocketAddr,
+    CancellationToken,
+    JoinHandle<Result<(), ServerError>>,
+) {
     let configuracion = Config {
         bind,
         port: 0,
         shards,
         sweep_interval_ms: 100,
+        requirepass,
     };
     let token = CancellationToken::new();
     let servidor = server::bind(&configuracion, token.clone())
