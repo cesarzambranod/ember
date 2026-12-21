@@ -70,6 +70,12 @@ pub enum EmberError {
     #[error("string exceeds maximum allowed size (proto-max-bulk-len)")]
     StringTooLong,
 
+    /// La clave existe con otro tipo: un hash donde se esperaba un string.
+    ///
+    /// Redis responde con el codigo `WRONGTYPE` y no con `ERR` (RNF-04.6).
+    #[error("Operation against a key holding the wrong kind of value")]
+    WrongType,
+
     /// Fallo de entrada/salida del socket o del store.
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
@@ -166,6 +172,14 @@ mod tests {
         assert_eq!(
             EmberError::StringTooLong.to_string(),
             "string exceeds maximum allowed size (proto-max-bulk-len)"
+        );
+    }
+
+    #[test]
+    fn display_wrong_type_coincide_con_redis() {
+        assert_eq!(
+            EmberError::WrongType.to_string(),
+            "Operation against a key holding the wrong kind of value"
         );
     }
 

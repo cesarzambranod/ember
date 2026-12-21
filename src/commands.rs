@@ -22,9 +22,9 @@ use crate::error::EmberError;
 use crate::pattern::Pattern;
 use crate::protocol::{
     encode_array, encode_bulk, encode_bulk_array, encode_bulk_nil, encode_bulk_strings,
-    encode_error, encode_integer, encode_simple_string,
+    encode_error, encode_error_con_codigo, encode_integer, encode_simple_string,
 };
-use crate::store::{EmberStore, SetOptions, Ttl, TtlAbsoluto};
+use crate::store::{EmberStore, Lectura, SetOptions, Ttl, TtlAbsoluto};
 
 /// Cantidad de claves que trae un lote de `SCAN` si no se pide otra.
 ///
@@ -248,6 +248,104 @@ pub enum Command {
     PExpireTime {
         /// Clave a consultar.
         key: Bytes,
+    },
+    /// `HSET <clave> <campo> <valor> [<campo> <valor> ...]`.
+    HSet {
+        /// Clave del hash.
+        key: Bytes,
+        /// Pares campo-valor a escribir.
+        pares: Vec<(Bytes, Bytes)>,
+    },
+    /// `HSETNX <clave> <campo> <valor>`.
+    HSetNx {
+        /// Clave del hash.
+        key: Bytes,
+        /// Campo a escribir.
+        campo: Bytes,
+        /// Valor del campo.
+        valor: Bytes,
+    },
+    /// `HGET <clave> <campo>`.
+    HGet {
+        /// Clave del hash.
+        key: Bytes,
+        /// Campo a leer.
+        campo: Bytes,
+    },
+    /// `HMGET <clave> <campo> [<campo> ...]`.
+    HMGet {
+        /// Clave del hash.
+        key: Bytes,
+        /// Campos a leer, en el orden pedido.
+        campos: Vec<Bytes>,
+    },
+    /// `HDEL <clave> <campo> [<campo> ...]`.
+    HDel {
+        /// Clave del hash.
+        key: Bytes,
+        /// Campos a borrar.
+        campos: Vec<Bytes>,
+    },
+    /// `HEXISTS <clave> <campo>`.
+    HExists {
+        /// Clave del hash.
+        key: Bytes,
+        /// Campo a consultar.
+        campo: Bytes,
+    },
+    /// `HLEN <clave>`.
+    HLen {
+        /// Clave del hash.
+        key: Bytes,
+    },
+    /// `HSTRLEN <clave> <campo>`.
+    HStrLen {
+        /// Clave del hash.
+        key: Bytes,
+        /// Campo a medir.
+        campo: Bytes,
+    },
+    /// `HKEYS <clave>`.
+    HKeys {
+        /// Clave del hash.
+        key: Bytes,
+    },
+    /// `HVALS <clave>`.
+    HVals {
+        /// Clave del hash.
+        key: Bytes,
+    },
+    /// `HGETALL <clave>`.
+    HGetAll {
+        /// Clave del hash.
+        key: Bytes,
+    },
+    /// `HMSET <clave> <campo> <valor> [<campo> <valor> ...]`.
+    HMSet {
+        /// Clave del hash.
+        key: Bytes,
+        /// Pares campo-valor a escribir.
+        pares: Vec<(Bytes, Bytes)>,
+    },
+    /// `HINCRBY <clave> <campo> <delta>`.
+    HIncrBy {
+        /// Clave del hash.
+        key: Bytes,
+        /// Campo del contador.
+        campo: Bytes,
+        /// Delta a sumar.
+        delta: i64,
+    },
+    /// `HSCAN <clave> <cursor> [MATCH <patrón>] [COUNT <n>]`.
+    HScan {
+        /// Clave del hash.
+        key: Bytes,
+        /// Cursor de la iteración; es opaco para el cliente (RF-02.58).
+        cursor: u64,
+        /// Patrón opcional que filtra el lote.
+        pattern: Option<Pattern>,
+        /// Cantidad máxima de campos del lote.
+        count: usize,
     },
     /// `RANDOMKEY`.
     RandomKey,
@@ -617,6 +715,138 @@ pub fn parse_command(args: &[Bytes]) -> Result<Command, EmberError> {
         };
     }
 
+    if nombre.eq_ignore_ascii_case("HSET") {
+        return match argumentos.len() {
+            0 | 1 => Err(EmberError::WrongArity { command: "HSET" }),
+            _ => Ok(Command::HSet {
+                key: argumentos[0].clone(),
+                pares: parse_pares_hash(&argumentos[1..], "HSET")?,
+            }),
+        };
+    }
+
+    if nombre.eq_ignore_ascii_case("HMSET") {
+        return match argumentos.len() {
+            0 | 1 => Err(EmberError::WrongArity { command: "HMSET" }),
+            _ => Ok(Command::HMSet {
+                key: argumentos[0].clone(),
+                pares: parse_pares_hash(&argumentos[1..], "HMSET")?,
+            }),
+        };
+    }
+
+    if nombre.eq_ignore_ascii_case("HSETNX") {
+        return match argumentos.len() {
+            3 => Ok(Command::HSetNx {
+                key: argumentos[0].clone(),
+                campo: argumentos[1].clone(),
+                valor: argumentos[2].clone(),
+            }),
+            _ => Err(EmberError::WrongArity { command: "HSETNX" }),
+        };
+    }
+
+    if nombre.eq_ignore_ascii_case("HGET") {
+        return match argumentos.len() {
+            2 => Ok(Command::HGet {
+                key: argumentos[0].clone(),
+                campo: argumentos[1].clone(),
+            }),
+            _ => Err(EmberError::WrongArity { command: "HGET" }),
+        };
+    }
+
+    if nombre.eq_ignore_ascii_case("HMGET") {
+        return match argumentos.len() {
+            0 => Err(EmberError::WrongArity { command: "HMGET" }),
+            _ => Ok(Command::HMGet {
+                key: argumentos[0].clone(),
+                campos: argumentos[1..].to_vec(),
+            }),
+        };
+    }
+
+    if nombre.eq_ignore_ascii_case("HDEL") {
+        return match argumentos.len() {
+            0 => Err(EmberError::WrongArity { command: "HDEL" }),
+            _ => Ok(Command::HDel {
+                key: argumentos[0].clone(),
+                campos: argumentos[1..].to_vec(),
+            }),
+        };
+    }
+
+    if nombre.eq_ignore_ascii_case("HEXISTS") {
+        return match argumentos.len() {
+            2 => Ok(Command::HExists {
+                key: argumentos[0].clone(),
+                campo: argumentos[1].clone(),
+            }),
+            _ => Err(EmberError::WrongArity { command: "HEXISTS" }),
+        };
+    }
+
+    if nombre.eq_ignore_ascii_case("HLEN") {
+        return match argumentos.len() {
+            1 => Ok(Command::HLen {
+                key: argumentos[0].clone(),
+            }),
+            _ => Err(EmberError::WrongArity { command: "HLEN" }),
+        };
+    }
+
+    if nombre.eq_ignore_ascii_case("HSTRLEN") {
+        return match argumentos.len() {
+            2 => Ok(Command::HStrLen {
+                key: argumentos[0].clone(),
+                campo: argumentos[1].clone(),
+            }),
+            _ => Err(EmberError::WrongArity { command: "HSTRLEN" }),
+        };
+    }
+
+    if nombre.eq_ignore_ascii_case("HKEYS") {
+        return match argumentos.len() {
+            1 => Ok(Command::HKeys {
+                key: argumentos[0].clone(),
+            }),
+            _ => Err(EmberError::WrongArity { command: "HKEYS" }),
+        };
+    }
+
+    if nombre.eq_ignore_ascii_case("HVALS") {
+        return match argumentos.len() {
+            1 => Ok(Command::HVals {
+                key: argumentos[0].clone(),
+            }),
+            _ => Err(EmberError::WrongArity { command: "HVALS" }),
+        };
+    }
+
+    if nombre.eq_ignore_ascii_case("HGETALL") {
+        return match argumentos.len() {
+            1 => Ok(Command::HGetAll {
+                key: argumentos[0].clone(),
+            }),
+            _ => Err(EmberError::WrongArity { command: "HGETALL" }),
+        };
+    }
+
+    if nombre.eq_ignore_ascii_case("HINCRBY") {
+        return match argumentos.len() {
+            3 => Ok(Command::HIncrBy {
+                key: argumentos[0].clone(),
+                campo: argumentos[1].clone(),
+                delta: parse_delta(&argumentos[2])?,
+            }),
+            _ => Err(EmberError::WrongArity { command: "HINCRBY" }),
+        };
+    }
+
+    if nombre.eq_ignore_ascii_case("HSCAN") {
+        return parse_hscan(argumentos);
+    }
+
     Err(EmberError::UnknownCommand {
         command: nombre.to_string(),
     })
@@ -763,6 +993,70 @@ fn parse_ttl_positivo(valor: &[u8], comando: &'static str) -> Result<u64, EmberE
     }
     u64::try_from(numero).map_err(|_| EmberError::InvalidExpireTime { command: comando })
 }
+/// Parsea los pares campo-valor de `HSET` y `HMSET`.
+///
+/// La cantidad de argumentos tiene que ser par y mayor que cero (RF-02.49,
+/// RF-02.56).
+fn parse_pares_hash(
+    argumentos: &[Bytes],
+    comando: &'static str,
+) -> Result<Vec<(Bytes, Bytes)>, EmberError> {
+    if argumentos.is_empty() || argumentos.len() % 2 != 0 {
+        return Err(EmberError::WrongArity { command: comando });
+    }
+    Ok(argumentos
+        .chunks(2)
+        .map(|par| (par[0].clone(), par[1].clone()))
+        .collect())
+}
+
+/// Parsea `HSCAN <clave> <cursor> [MATCH <patrón>] [COUNT <n>]`.
+///
+/// El cursor es un entero decimal opaco (RF-02.58).
+fn parse_hscan(argumentos: &[Bytes]) -> Result<Command, EmberError> {
+    let Some((clave, resto)) = argumentos.split_first() else {
+        return Err(EmberError::WrongArity { command: "HSCAN" });
+    };
+    let Some(cursor) = resto.first() else {
+        return Err(EmberError::WrongArity { command: "HSCAN" });
+    };
+    let cursor = parse_cursor(cursor)?;
+    let mut patron: Option<Pattern> = None;
+    let mut count: Option<usize> = None;
+    let mut indice = 1;
+    while indice < resto.len() {
+        if resto[indice].eq_ignore_ascii_case(b"MATCH") {
+            let valor = resto.get(indice + 1).ok_or(EmberError::Syntax)?;
+            patron = Some(Pattern::new(valor));
+            indice += 2;
+        } else if resto[indice].eq_ignore_ascii_case(b"COUNT") {
+            let valor = resto.get(indice + 1).ok_or(EmberError::Syntax)?;
+            count = Some(parse_count_scan(valor)?);
+            indice += 2;
+        } else {
+            return Err(EmberError::Syntax);
+        }
+    }
+    Ok(Command::HScan {
+        key: clave.clone(),
+        cursor,
+        pattern: patron,
+        count: count.unwrap_or(DEFAULT_SCAN_COUNT),
+    })
+}
+
+/// Aplana los pares campo-valor en un vector alternado.
+///
+/// `HGETALL` y `HSCAN` devuelven un array plano, como en Redis (RF-02.54).
+fn plano(pares: Vec<(Bytes, Bytes)>) -> Vec<Bytes> {
+    let mut salida = Vec::with_capacity(pares.len() * 2);
+    for (campo, valor) in pares {
+        salida.push(campo);
+        salida.push(valor);
+    }
+    salida
+}
+
 /// Parsea un indice de `GETRANGE`, `SETRANGE` o de un TTL absoluto.
 ///
 /// Un valor no numerico es el error de Redis (`NotAnInteger`).
@@ -877,9 +1171,11 @@ pub fn execute_command(cmd: &Command, store: &EmberStore) -> Result<Bytes, Ember
         Command::Ping {
             message: Some(mensaje),
         } => encode_bulk(mensaje),
-        Command::Get { key } => match store.get(key) {
-            Some(valor) => encode_bulk(&valor),
-            None => encode_bulk_nil(),
+        Command::Get { key } => match store.leer(key) {
+            Lectura::Ausente => encode_bulk_nil(),
+            Lectura::Texto(valor) => encode_bulk(&valor),
+            // La clave es de otro tipo: Redis responde WRONGTYPE (RF-02.63).
+            Lectura::Hash => return Err(EmberError::WrongType),
         },
         Command::Set {
             key,
@@ -890,7 +1186,7 @@ pub fn execute_command(cmd: &Command, store: &EmberStore) -> Result<Bytes, Ember
             // Todas las opciones pasan por set_with: es el unico camino que
             // conoce KEEPTTL (conserva el vencimiento previo) y las
             // condiciones NX/XX (que dejan la clave intacta si no se cumplen).
-            let escrito = store.set_with(key.clone(), value.clone(), *ttl, *options);
+            let escrito = store.set_with(key.clone(), value.clone(), *ttl, *options)?;
             if options.nx || options.xx {
                 // Con NX o XX, Redis responde OK si se escribio y bulk nil si la
                 // condicion no se cumple.
@@ -936,9 +1232,9 @@ pub fn execute_command(cmd: &Command, store: &EmberStore) -> Result<Bytes, Ember
         }
         Command::IncrBy { key, delta } => encode_integer(store.incr_by(key, *delta)?),
         Command::DecrBy { key, delta } => encode_integer(store.decr_by(key, *delta)?),
-        Command::MGet { keys } => encode_bulk_array(&store.get_many(keys)),
+        Command::MGet { keys } => encode_bulk_array(&store.get_many(keys)?),
         Command::MSet { pares } => {
-            store.set_many(pares);
+            store.set_many(pares)?;
             encode_simple_string("OK")
         }
         Command::Scan {
@@ -958,21 +1254,21 @@ pub fn execute_command(cmd: &Command, store: &EmberStore) -> Result<Bytes, Ember
             Some(clave) => encode_bulk(&clave),
             None => encode_bulk_nil(),
         },
-        Command::Append { key, value } => encode_integer(cantidad(store.append(key, value))),
-        Command::StrLen { key } => encode_integer(cantidad(store.str_len(key))),
-        Command::GetRange { key, start, end } => encode_bulk(&store.get_range(key, *start, *end)),
+        Command::Append { key, value } => encode_integer(cantidad(store.append(key, value)?)),
+        Command::StrLen { key } => encode_integer(cantidad(store.str_len(key)?)),
+        Command::GetRange { key, start, end } => encode_bulk(&store.get_range(key, *start, *end)?),
         Command::SetRange { key, offset, value } => {
             encode_integer(cantidad(store.set_range(key, *offset, value)?))
         }
-        Command::GetSet { key, value } => match store.get_set(key, value.clone()) {
+        Command::GetSet { key, value } => match store.get_set(key, value.clone())? {
             Some(valor) => encode_bulk(&valor),
             None => encode_bulk_nil(),
         },
-        Command::GetDel { key } => match store.get_del(key) {
+        Command::GetDel { key } => match store.get_del(key)? {
             Some(valor) => encode_bulk(&valor),
             None => encode_bulk_nil(),
         },
-        Command::GetEx { key, ttl, persist } => match store.get_ex(key, *ttl, *persist) {
+        Command::GetEx { key, ttl, persist } => match store.get_ex(key, *ttl, *persist)? {
             Some(valor) => encode_bulk(&valor),
             None => encode_bulk_nil(),
         },
@@ -1009,6 +1305,42 @@ pub fn execute_command(cmd: &Command, store: &EmberStore) -> Result<Bytes, Ember
             TtlAbsoluto::NoExpiry => encode_integer(-1),
             TtlAbsoluto::ExpiresAtUnixMs(millis) => encode_integer(millis),
         },
+        Command::HSet { key, pares } => encode_integer(cantidad(store.hset(key, pares)?)),
+        Command::HSetNx { key, campo, valor } => {
+            encode_integer(i64::from(store.hsetnx(key, campo, valor.clone())?))
+        }
+        Command::HGet { key, campo } => match store.hget(key, campo)? {
+            Some(valor) => encode_bulk(&valor),
+            None => encode_bulk_nil(),
+        },
+        Command::HMGet { key, campos } => encode_bulk_array(&store.hmget(key, campos)?),
+        Command::HDel { key, campos } => encode_integer(cantidad(store.hdel(key, campos)?)),
+        Command::HExists { key, campo } => encode_integer(i64::from(store.hexists(key, campo)?)),
+        Command::HLen { key } => encode_integer(cantidad(store.hlen(key)?)),
+        Command::HStrLen { key, campo } => encode_integer(cantidad(store.hstrlen(key, campo)?)),
+        Command::HKeys { key } => encode_bulk_strings(&store.hkeys(key)?),
+        Command::HVals { key } => encode_bulk_strings(&store.hvals(key)?),
+        Command::HGetAll { key } => encode_bulk_strings(&plano(store.hgetall(key)?)),
+        Command::HMSet { key, pares } => {
+            store.hset(key, pares)?;
+            encode_simple_string("OK")
+        }
+        Command::HIncrBy { key, campo, delta } => {
+            encode_integer(store.hincrby(key, campo, *delta)?)
+        }
+        Command::HScan {
+            key,
+            cursor,
+            pattern,
+            count,
+        } => {
+            let (campos, siguiente) = store.hscan(key, *cursor, *count, pattern.as_ref())?;
+            let cursor_texto = siguiente.to_string();
+            encode_array(&[
+                encode_bulk(cursor_texto.as_bytes()),
+                encode_bulk_strings(&plano(campos)),
+            ])
+        }
     };
     Ok(respuesta)
 }
@@ -1019,7 +1351,11 @@ pub fn execute_command(cmd: &Command, store: &EmberStore) -> Result<Bytes, Ember
 /// del formato. Vive en `commands.rs` y no en `error.rs` porque `error.rs` no
 /// puede depender de `protocol.rs` (regla de dependencia, design.md §2).
 pub fn encode_error_frame(err: &EmberError) -> Bytes {
-    encode_error(&err.to_string())
+    match err {
+        // Redis manda el tipo equivocado con su propio codigo (RNF-04.6).
+        EmberError::WrongType => encode_error_con_codigo("WRONGTYPE", &err.to_string()),
+        other => encode_error(&other.to_string()),
+    }
 }
 
 /// Convierte una cantidad de claves en el entero de la respuesta.
@@ -2294,5 +2630,205 @@ mod tests {
                 "aridad aceptada de {linea:?}: {respuesta:?}"
             );
         }
+    }
+    // ------------------------------------------------------- H18: los hashes
+
+    #[test]
+    fn hset_devuelve_la_cantidad_de_campos_nuevos() {
+        let (_clock, store) = store();
+        assert_eq!(
+            frame(&["HSET", "h", "f1", "v1", "f2", "v2"], &store),
+            esperado(":2~")
+        );
+        // Sobrescribir un campo que ya existe no cuenta como campo nuevo.
+        assert_eq!(frame(&["HSET", "h", "f1", "otro"], &store), esperado(":0~"));
+    }
+
+    #[test]
+    fn hmset_devuelve_ok() {
+        let (_clock, store) = store();
+        assert_eq!(
+            frame(&["HMSET", "h", "f1", "v1", "f2", "v2"], &store),
+            esperado("+OK~")
+        );
+        assert_eq!(frame(&["HLEN", "h"], &store), esperado(":2~"));
+    }
+
+    #[test]
+    fn hget_lee_un_campo_y_devuelve_nil_si_no_existe() {
+        let (_clock, store) = store();
+        frame(&["HSET", "h", "f1", "v1"], &store);
+        assert_eq!(frame(&["HGET", "h", "f1"], &store), esperado("$2~v1~"));
+        assert_eq!(frame(&["HGET", "h", "no"], &store), esperado("$-1~"));
+        assert_eq!(
+            frame(&["HGET", "no-existe", "f1"], &store),
+            esperado("$-1~")
+        );
+    }
+
+    #[test]
+    fn hmget_devuelve_los_campos_en_el_order_pedido() {
+        let (_clock, store) = store();
+        frame(&["HSET", "h", "f1", "v1"], &store);
+        assert_eq!(
+            frame(&["HMGET", "h", "f1", "no"], &store),
+            esperado("*2~$2~v1~$-1~")
+        );
+    }
+
+    #[test]
+    fn hdel_borra_campos_y_la_clave_se_van_sin_campos() {
+        let (_clock, store) = store();
+        frame(&["HSET", "h", "f1", "v1", "f2", "v2"], &store);
+        assert_eq!(frame(&["HDEL", "h", "f1"], &store), esperado(":1~"));
+        assert_eq!(frame(&["EXISTS", "h"], &store), esperado(":1~"));
+        assert_eq!(frame(&["HDEL", "h", "f2"], &store), esperado(":1~"));
+        // La clave se fue del keyspace con su ultimo campo.
+        assert_eq!(frame(&["EXISTS", "h"], &store), esperado(":0~"));
+    }
+
+    #[test]
+    fn hexists_hlen_y_hstrlen() {
+        let (_clock, store) = store();
+        frame(&["HSET", "h", "f1", "hola"], &store);
+        assert_eq!(frame(&["HEXISTS", "h", "f1"], &store), esperado(":1~"));
+        assert_eq!(frame(&["HEXISTS", "h", "no"], &store), esperado(":0~"));
+        assert_eq!(frame(&["HLEN", "h"], &store), esperado(":1~"));
+        assert_eq!(frame(&["HSTRLEN", "h", "f1"], &store), esperado(":4~"));
+    }
+
+    #[test]
+    fn hkeys_hvals_y_hgetall_devuelven_los_campos_ordenados() {
+        let (_clock, store) = store();
+        frame(&["HSET", "h", "b", "2", "a", "1"], &store);
+        assert_eq!(frame(&["HKEYS", "h"], &store), esperado("*2~$1~a~$1~b~"));
+        assert_eq!(frame(&["HVALS", "h"], &store), esperado("*2~$1~1~$1~2~"));
+        assert_eq!(
+            frame(&["HGETALL", "h"], &store),
+            esperado("*4~$1~a~$1~1~$1~b~$1~2~")
+        );
+    }
+
+    #[test]
+    fn hincrby_incrementa_un_campo() {
+        let (_clock, store) = store();
+        assert_eq!(frame(&["HINCRBY", "h", "n", "5"], &store), esperado(":5~"));
+        assert_eq!(frame(&["HINCRBY", "h", "n", "-2"], &store), esperado(":3~"));
+    }
+
+    #[test]
+    fn hincrby_rechaza_un_delta_no_numerico() {
+        let (_clock, store) = store();
+        let respuesta = frame(&["HINCRBY", "h", "n", "hola"], &store);
+        assert!(
+            respuesta.starts_with(b"-ERR value is not an integer"),
+            "respuesta inesperada: {respuesta:?}"
+        );
+    }
+
+    #[test]
+    fn hscan_devuelve_el_cursor_y_los_campos() {
+        let (_clock, store) = store();
+        frame(&["HSET", "h", "a", "1", "b", "2"], &store);
+        assert_eq!(
+            frame(&["HSCAN", "h", "0"], &store),
+            esperado("*2~$1~0~*4~$1~a~$1~1~$1~b~$1~2~")
+        );
+    }
+
+    #[test]
+    fn hscan_filtra_los_campos_con_match() {
+        let (_clock, store) = store();
+        frame(&["HSET", "h", "a:1", "1", "b:1", "2"], &store);
+        assert_eq!(
+            frame(&["HSCAN", "h", "0", "MATCH", "a:*"], &store),
+            esperado("*2~$1~0~*2~$3~a:1~$1~1~")
+        );
+    }
+
+    #[test]
+    fn hsetnx_solo_crea_el_campo_si_no_existe() {
+        let (_clock, store) = store();
+        assert_eq!(frame(&["HSETNX", "h", "f", "v1"], &store), esperado(":1~"));
+        assert_eq!(frame(&["HSETNX", "h", "f", "v2"], &store), esperado(":0~"));
+        assert_eq!(frame(&["HGET", "h", "f"], &store), esperado("$2~v1~"));
+    }
+
+    #[test]
+    fn type_de_un_hash_devuelve_hash() {
+        let (_clock, store) = store();
+        frame(&["HSET", "h", "f1", "v1"], &store);
+        assert_eq!(frame(&["TYPE", "h"], &store), esperado("+hash~"));
+    }
+
+    #[test]
+    fn get_sobre_un_hash_devuelve_wrongtype() {
+        let (_clock, store) = store();
+        frame(&["HSET", "h", "f1", "v1"], &store);
+        assert_eq!(
+            frame(&["GET", "h"], &store),
+            esperado("-WRONGTYPE Operation against a key holding the wrong kind of value~")
+        );
+    }
+
+    #[test]
+    fn los_comandos_de_string_sobre_un_hash_dan_wrongtype() {
+        let (_clock, store) = store();
+        frame(&["HSET", "h", "f1", "v1"], &store);
+        for linea in [
+            vec!["GET", "h"],
+            vec!["APPEND", "h", "x"],
+            vec!["STRLEN", "h"],
+            vec!["GETRANGE", "h", "0", "1"],
+            vec!["SET", "h", "x"],
+            vec!["GETSET", "h", "x"],
+            vec!["GETDEL", "h"],
+            vec!["INCR", "h"],
+        ] {
+            let respuesta = frame(&linea, &store);
+            assert!(
+                respuesta.starts_with(b"-WRONGTYPE "),
+                "respuesta sin WRONGTYPE de {linea:?}: {respuesta:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn los_comandos_hash_rechazan_la_aridad_incorrecta() {
+        let (_clock, store) = store();
+        for linea in [
+            vec!["HSET"],
+            vec!["HSET", "h"],
+            vec!["HSET", "h", "f"],
+            vec!["HMSET", "h", "f"],
+            vec!["HSETNX", "h", "f"],
+            vec!["HGET", "h"],
+            vec!["HMGET"],
+            vec!["HDEL"],
+            vec!["HEXISTS", "h"],
+            vec!["HLEN"],
+            vec!["HSTRLEN", "h"],
+            vec!["HKEYS"],
+            vec!["HVALS"],
+            vec!["HGETALL"],
+            vec!["HINCRBY", "h", "f"],
+            vec!["HSCAN", "h"],
+        ] {
+            let respuesta = frame(&linea, &store);
+            assert!(
+                respuesta.starts_with(b"-ERR wrong number of arguments"),
+                "aridad aceptada de {linea:?}: {respuesta:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn hscan_rechaza_un_cursor_invalido() {
+        let (_clock, store) = store();
+        let respuesta = frame(&["HSCAN", "h", "no-cursor"], &store);
+        assert!(
+            respuesta.starts_with(b"-ERR invalid cursor"),
+            "respuesta inesperada: {respuesta:?}"
+        );
     }
 }

@@ -11,7 +11,7 @@ con `tokio`.
 
 **Estado:** v0.2.0 publicado — 18 comandos, 240 tests. El crate esta en
 [crates.io](https://crates.io/crates/ember-cache) con el nombre `ember-cache`.
-En `develop`: strings avanzados y TTL absoluto (H17) — 36 comandos, 368 tests.
+En `develop`: la familia hash (H18) — 50 comandos, 404 tests.
 
 **Comparativa con Redis:** [benchmarks y brecha de comandos](BENCHMARKS.md).
 
@@ -132,7 +132,7 @@ operador, y por eso el default no cambia.
 | `INCRBY <clave> <delta>` | entero | Suma el delta al contador. |
 | `DECRBY <clave> <delta>` | entero | Resta el delta al contador. |
 | `PERSIST <clave>` | `:1` / `:0` | Quita el TTL de la clave. |
-| `TYPE <clave>` | simple string | `string` o `none`. |
+| `TYPE <clave>` | simple string | `string`, `hash` o `none`. |
 | `DBSIZE` | entero | Cantidad de claves del keyspace; las expiradas no cuentan. |
 | `FLUSHDB` | `+OK` | Borra todas las claves. |
 | `MGET <clave> [<clave> ...]` | array | Un elemento por clave, en el orden pedido; `$-1` para las inexistentes. |
@@ -155,11 +155,35 @@ operador, y por eso el default no cambia.
 | `PEXPIRE <clave> <milisegundos>` | `:1` / `:0` | TTL relativo en milisegundos; con `≤ 0` borra la clave. |
 | `EXPIRETIME <clave>` | entero | Instante de expiración en segundos Unix; `-1` sin TTL, `-2` inexistente. |
 | `PEXPIRETIME <clave>` | entero | Instante de expiración en milisegundos Unix; mismos sentinelas. |
+| `HSET <clave> <campo> <valor> [<campo> <valor> ...]` | entero | Cantidad de campos **nuevos**: los que ya existían se sobrescriben y no cuentan. |
+| `HMSET <clave> <campo> <valor> [<campo> <valor> ...]` | `+OK` | Escribe varios campos de una vez. |
+| `HSETNX <clave> <campo> <valor>` | `:1` / `:0` | Escribe el campo solo si **no** existe; si ya existe, la clave queda intacta. |
+| `HGET <clave> <campo>` | bulk string o `$-1` | Valor del campo; bulk nil si el campo no existe. |
+| `HMGET <clave> <campo> [<campo> ...]` | array | Un elemento por campo, en el orden pedido; `$-1` para los que no existen. |
+| `HDEL <clave> <campo> [<campo> ...]` | entero | Cantidad de campos borrados. Con el **último**, la clave desaparece del keyspace. |
+| `HEXISTS <clave> <campo>` | `:1` / `:0` | Indica si el hash tiene ese campo. |
+| `HLEN <clave>` | entero | Cantidad de campos del hash; `0` si la clave no existe. |
+| `HSTRLEN <clave> <campo>` | entero | Longitud del valor del campo; `0` si el campo no existe. |
+| `HKEYS <clave>` | array | Los campos del hash, **ordenados por bytes**. |
+| `HVALS <clave>` | array | Los valores del hash, en el mismo orden que `HKEYS`. |
+| `HGETALL <clave>` | array | Campo y valor alternados, **ordenados por bytes**. |
+| `HINCRBY <clave> <campo> <delta>` | entero | Incrementa el contador del campo; lo crea si no existe. |
+| `HSCAN <clave> <cursor> [MATCH <patrón>] [COUNT <n>]` | array | Cursor (bulk string) y lote de campos; `COUNT` es una pista (10 por defecto). |
 
 `EX` y `PX` juntos son un error de sintaxis, y `NX` y `XX` también son excluyentes
 entre sí. Como en Redis, un `SET` con argumentos de más o con una opción sin valor responde
 `-ERR syntax error`. Con `NX` o `XX` la respuesta es `+OK` si se escribe y bulk nil
 (`$-1`) si no, y en ese caso la clave queda intacta.
+
+Un **hash** es un mapa de campo a valor. La clave del keyspace puede ser un string o un
+hash, nunca las dos cosas: si un comando de string o de contador se encuentra con un hash,
+responde `-WRONGTYPE Operation against a key holding the wrong kind of value` y el hash
+queda intacto. Es el único error de Ember con un código propio; el resto usa `-ERR`.
+
+`HSET` devuelve la cantidad de campos **nuevos** y `HMSET` devuelve `+OK`. `HGETALL`,
+`HKEYS`, `HVALS` y `HSCAN` devuelven los campos **ordenados por bytes**: la respuesta es
+reproducible y el cursor de `HSCAN` —la posición dentro de esos campos— es reanudable
+(L-14).
 
 `INCR`/`DECR` (y `INCRBY`/`DECRBY`) sobre un valor que no es un entero devuelven
 `-ERR value is not an integer or out of range`, y un desborde del rango de `i64` devuelve
@@ -189,6 +213,8 @@ redis-cli -p 6379 del k           # (integer) 1
 redis-cli -p 6379 set n v nx       # (integer) 1
 redis-cli -p 6379 type k           # string
 redis-cli -p 6379 mget k no-existe  # 1) "v" 2) (nil)
+redis-cli -p 6379 hset h campo valor  # (integer) 1
+redis-cli -p 6379 hgetall h          # 1) "campo" 2) "valor"
 ```
 
 Con el cliente propio:
@@ -318,6 +344,8 @@ main.rs       config (CLI > env > defaults) · bind · apagado ordenado
 - **L-13**: el TTL absoluto se traduce con la hora del sistema: un `EXPIREAT` calculado por el
   cliente puede quedar desfasado si el reloj del sistema se mueve. Los TTL ya fijados siguen
   siendo monotónicos.
+- **L-14**: `HGETALL`, `HKEYS`, `HVALS` y `HSCAN` ordenan los campos del hash: `O(n log n)`
+  por llamada, con `n` la cantidad de campos.
 
 La lista completa, con severidad y plan para cada punto, está en el paquete de spec local:
 `specs/design.md` § 11. Ese directorio **no se versiona**: es documentación de trabajo del MVP.

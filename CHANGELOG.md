@@ -8,6 +8,17 @@ Registro de los cambios de Ember. El formato sigue
 
 ### Added
 
+- **H18 — La familia hash** ([#25](https://github.com/cesarzambranod/ember/pull/25)):
+  `HSET`, `HGET`, `HDEL`, `HEXISTS`, `HLEN`, `HGETALL`, `HMGET`, `HMSET`, `HINCRBY` y `HSCAN`,
+  más `HSETNX`, `HKEYS`, `HVALS` y `HSTRLEN`, con la semántica de Redis. El hash **no** es un
+  segundo keyspace: el valor de una clave es un string o un hash, nunca las dos cosas, así que
+  la expiración, el índice de TTL, el barrido, `DEL`, `EXISTS`, `TTL`, `DBSIZE`, `KEYS` y
+  `SCAN` funcionan igual que con un string. Un comando de string o de contador que se
+  encuentra con un hash responde
+  `-WRONGTYPE Operation against a key holding the wrong kind of value`: es el primer error de
+  Ember con un código propio, el resto usa `-ERR`. `HGETALL`, `HKEYS`, `HVALS` y `HSCAN`
+  devuelven los campos ordenados por bytes, lo que hace la respuesta reproducible y el cursor
+  de `HSCAN` reanudable (L-14).
 - **H17 — Strings avanzados y TTL absoluto** ([#24](https://github.com/cesarzambranod/ember/pull/24)):
   la familia de strings de Redis (`APPEND`, `STRLEN`, `GETRANGE`, `SETRANGE`, `GETSET`, `GETDEL`,
   `GETEX`), la de copiar y renombrar (`COPY`, `RENAME`, `RENAMENX`) y la de TTL absoluto
@@ -25,6 +36,9 @@ Registro de los cambios de Ember. El formato sigue
 
 ### Changed
 
+- El valor de una clave del store pasó de ser un `Bytes` a ser un enum con las variantes `Texto`
+  y `Hash`. Los accesores que pueden encontrarse con un hash devuelven
+  `Err(EmberError::WrongType)` en lugar de un valor: es un cambio de la API de la biblioteca.
 - Un prefijo que no sea `*` ya no es un error de protocolo: es una orden inline. Un array RESP
   malformado sigue siéndolo.
 - El barrido de invariantes ahora exige que el reloj de pared (`SystemTime`) aparezca **solo** en

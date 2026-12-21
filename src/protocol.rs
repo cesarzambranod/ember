@@ -129,9 +129,19 @@ pub fn encode_array(frames: &[Bytes]) -> Bytes {
 }
 /// Codifica un error: `-ERR <mensaje>\r\n` (RF-01.8).
 pub fn encode_error(message: &str) -> Bytes {
-    let mut out = BytesMut::with_capacity(message.len() + 8);
-    out.put_slice(b"-ERR ");
-    out.put_slice(message.as_bytes());
+    encode_error_con_codigo("ERR", message)
+}
+
+/// Codifica un error con su codigo: `-<codigo> <mensaje>\r\n`.
+///
+/// Redis usa `ERR` para casi todo, pero `WRONGTYPE` lleva su propio codigo
+/// (RF-02.63, RNF-04.6).
+pub fn encode_error_con_codigo(codigo: &str, mensaje: &str) -> Bytes {
+    let mut out = BytesMut::with_capacity(codigo.len() + mensaje.len() + 8);
+    out.put_slice(b"-");
+    out.put_slice(codigo.as_bytes());
+    out.put_slice(b" ");
+    out.put_slice(mensaje.as_bytes());
     out.put_slice(b"\r\n");
     out.freeze()
 }
