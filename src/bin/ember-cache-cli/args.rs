@@ -23,6 +23,7 @@ Opciones:
       --url <url>       redis://<host>:<puerto> (tiene prioridad sobre --host y --port)
       --raw             Muestra el frame crudo de la respuesta, sin interpretarlo
       --pipe            Lee ordenes de stdin y escribe los frames crudos
+      --requirepass <clave> Contrasena con la que se autentica (RF-06.25)
   -h, --help            Imprime esta ayuda y termina
 
 Sin COMANDO el cliente entra en modo REPL: lee ordenes de stdin hasta EOF o QUIT.
@@ -46,6 +47,8 @@ pub struct Args {
     pub raw: bool,
     /// Modo pipe: leer ordenes de stdin y emitir frames crudos.
     pub pipe: bool,
+    /// La contrasena con la que se autentica, si se dio.
+    pub requirepass: Option<String>,
     /// Se pidio la ayuda.
     pub help: bool,
     /// La orden a ejecutar, con sus argumentos.
@@ -60,6 +63,7 @@ impl Default for Args {
             url: None,
             raw: false,
             pipe: false,
+            requirepass: None,
             help: false,
             comando: Vec::new(),
         }
@@ -132,6 +136,9 @@ impl Args {
                 }
                 "--raw" => args.raw = true,
                 "--pipe" => args.pipe = true,
+                "--requirepass" => {
+                    args.requirepass = Some(valor(argv, &mut index, flag, valor_inline)?);
+                }
                 "-h" | "--help" => args.help = true,
                 otro => return Err(ArgsError::UnknownFlag(otro.to_string())),
             }

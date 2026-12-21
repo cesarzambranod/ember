@@ -8,6 +8,14 @@ Registro de los cambios de Ember. El formato sigue
 
 ### Added
 
+- **H22 — La autenticación del servidor** ([#29](https://github.com/cesarzambranod/ember/pull/29)):
+  `requirepass` por la CLI (`--requirepass`) o por el entorno (`EMBER_REQUIREPASS`). Con
+  contraseña configurada, una conexión sin autenticar recibe `-NOAUTH Authentication required.` y
+  el comando **no** se ejecuta; `AUTH <contraseña>` responde `+OK` con la contraseña correcta y
+  `-ERR invalid password` con la incorrecta, y la conexión queda habilitada mientras viva. El
+  cliente `ember-cache-cli` se autentica al conectar con `--requirepass`. La contraseña se
+  compara sin el camino rápido del `==` (para que el prefijo correcto no se filtre por
+  temporización) y el `Debug` de la configuración la redacta.
 - **H26 — El camino pipelined** ([#28](https://github.com/cesarzambranod/ember/pull/28)): las
   conexiones aceptadas usan `TCP_NODELAY`, las respuestas de un lote se acumulan en un buffer y
   se escriben **una sola vez** por lote (con tope de 64 KB), el parser escribe los argumentos en
@@ -18,7 +26,11 @@ Registro de los cambios de Ember. El formato sigue
 
 ### Changed
 
-**Ruptura de API de la biblioteca.** `protocol::try_parse_command` desaparece: el parser pasa a
+**Ruptura de API de la biblioteca.** `handle_client` gana un parámetro: el `Arc<Credencial>` del
+servidor. `Config` gana el campo `requirepass` y su `Debug` es manual, para poder redactar la
+contraseña. Sin `--requirepass`, el servidor y el cliente se comportan exactamente igual que antes.
+
+**Ruptura de API de la biblioteca (H26).** `protocol::try_parse_command` desaparece: el parser pasa a
 ser el tipo `protocol::Parser`, que se crea por conexión y reutiliza el vector de argumentos;
 los argumentos del comando parseado se leen en `Parser::args()` y `ComandoLeido::Orden` ya no
 lleva los argumentos dentro. El atajo `protocol::try_parse_array_of_bulk_strings` sigue igual.

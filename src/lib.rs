@@ -19,6 +19,7 @@
 // con `#[path = "../tests/support/mod.rs"]`.
 extern crate self as ember;
 
+pub mod auth;
 pub mod commands;
 pub mod config;
 pub mod error;
@@ -36,6 +37,7 @@ use bytes::{Bytes, BytesMut};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 
+use crate::auth::{Credencial, Sesion};
 use crate::store::EmberStore;
 
 /// Capacidad inicial del buffer de entrada de la conexion (64 KB).
@@ -69,6 +71,7 @@ const TOPE_LOTE: usize = 64 * 1024;
 pub async fn handle_client<S>(
     socket: S,
     store: Arc<EmberStore>,
+    credencial: Arc<Credencial>,
     shutdown: CancellationToken,
 ) -> Result<(), EmberError>
 where
@@ -80,6 +83,8 @@ where
     let mut entrada = BytesMut::with_capacity(BUFFER_ENTRADA);
     let mut lote = BytesMut::with_capacity(BUFFER_ENTRADA);
     let mut parser = protocol::Parser::new();
+    // El estado de autenticacion es de la conexion (D-22, D-23).
+    let mut sesion = Sesion::new();
 
     loop {
         let leido = tokio::select! {
@@ -110,7 +115,21 @@ where
                 // (RF-01.15).
                 Ok(Some(protocol::ComandoLeido::Ignorar)) => continue,
                 Ok(Some(protocol::ComandoLeido::Orden)) => {
-                    let respuesta = responder(parser.args(), &store);
+                    // El gate de autenticacion decide si el comando se ejecuta
+                    // (RF-06.22): sin autenticar, responde -NOAUTH y el
+                    // comando no toca el store.
+                    let argumentos = parser.args();
+                    let nombre = argumentos
+                        .first()
+                        .map(|arg| arg.as_ref())
+                        .unwrap_or_default();
+                    // Los argumentos sin el nombre: un array vacio no tiene
+                    // ninguno, y la indexacion directa entraria en panic.
+                    let resto: &[Bytes] = argumentos.get(1..).unwrap_or_default();
+                    let respuesta = match auth::decidir(&credencial, &mut sesion, nombre, resto) {
+                        Some(frame) => frame,
+                        None => responder(argumentos, &store),
+                    };
                     // Las respuestas del lote se acumulan (RF-06.18).
                     lote.extend_from_slice(&respuesta);
                     if lote.len() >= TOPE_LOTE {
