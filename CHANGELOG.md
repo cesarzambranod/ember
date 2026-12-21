@@ -4,7 +4,22 @@ Registro de los cambios de Ember. El formato sigue
 [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) y el versionado
 [semántico](https://semver.org/lang/es/).
 
-## Unreleased
+## 0.3.0 - 2026-12-21
+
+Tercer release de Ember. Suma tres historias de Redis que faltaban —la iteración del
+keyspace, la familia de strings con TTL absoluto y la familia hash— y consolida el crate
+como `ember-cache` 0.3.0.
+
+Estado del release: 50 comandos, 404 tests, sin dependencias fuera de `bytes`, `thiserror`,
+`tokio` y `tokio-util`. El crate publica dos binarios: `ember` (el servidor) y
+`ember-cache-cli` (el cliente); la biblioteca conserva el nombre `ember`.
+
+**Ruptura de API de la biblioteca.** El valor de una clave del store pasó de ser un `Bytes`
+a ser el enum `Valor` (`Texto` o `Hash`), y nueve accesores (`set_with`, `get_many`,
+`set_many`, `append`, `str_len`, `get_range`, `get_set`, `get_del`, `get_ex`) ahora
+devuelven `Result` para poder rechazar un hash con `Err(EmberError::WrongType)`. El
+**servidor** y el **cliente** no cambian de comportamiento: la ruptura es solo para quien
+use la biblioteca como biblioteca. Por eso el release es **0.3.0** y no 0.2.1.
 
 ### Added
 
