@@ -523,3 +523,166 @@ async fn una_linea_inline_en_blanco_se_ignora() {
 
     token.cancel();
 }
+
+#[tokio::test]
+async fn los_strings_avanzados_funcionan_sobre_tcp() {
+    let (direccion, token) = servidor().await;
+    let mut cliente = Cliente::conectar(direccion).await;
+
+    // APPEND crea la clave y devuelve la longitud.
+    assert_eq!(
+        cliente.ejecutar(&["APPEND", "k", "hola"]).await,
+        respuesta(":4~")
+    );
+    assert_eq!(
+        cliente.ejecutar(&["APPEND", "k", " mundo"]).await,
+        respuesta(":10~")
+    );
+    assert_eq!(
+        cliente.ejecutar(&["GET", "k"]).await,
+        respuesta("$10~hola mundo~")
+    );
+    // STRLEN mide el valor.
+    assert_eq!(cliente.ejecutar(&["STRLEN", "k"]).await, respuesta(":10~"));
+    // GETRANGE recorta y acepta indices negativos.
+    assert_eq!(
+        cliente.ejecutar(&["GETRANGE", "k", "0", "3"]).await,
+        respuesta("$4~hola~")
+    );
+    assert_eq!(
+        cliente.ejecutar(&["GETRANGE", "k", "-5", "-1"]).await,
+        respuesta("$5~mundo~")
+    );
+    // SETRANGE devuelve la longitud resultante.
+    assert_eq!(
+        cliente.ejecutar(&["SETRANGE", "s", "2", "ab"]).await,
+        respuesta(":4~")
+    );
+    // GETSET devuelve el valor anterior.
+    assert_eq!(
+        cliente.ejecutar(&["GETSET", "k", "nuevo"]).await,
+        respuesta("$10~hola mundo~")
+    );
+    // GETDEL devuelve el valor y borra la clave.
+    assert_eq!(
+        cliente.ejecutar(&["GETDEL", "k"]).await,
+        respuesta("$5~nuevo~")
+    );
+    assert_eq!(cliente.ejecutar(&["EXISTS", "k"]).await, respuesta(":0~"));
+    // GETEX devuelve el valor y fija el TTL.
+    cliente.ejecutar(&["SET", "g", "v"]).await;
+    assert_eq!(
+        cliente.ejecutar(&["GETEX", "g", "EX", "60"]).await,
+        respuesta("$1~v~")
+    );
+    assert_eq!(cliente.ejecutar(&["TTL", "g"]).await, respuesta(":60~"));
+
+    token.cancel();
+}
+
+#[tokio::test]
+async fn copy_y_rename_funcionan_sobre_tcp() {
+    let (direccion, token) = servidor().await;
+    let mut cliente = Cliente::conectar(direccion).await;
+
+    cliente.ejecutar(&["SET", "o", "v"]).await;
+    // COPY copia el valor.
+    assert_eq!(
+        cliente.ejecutar(&["COPY", "o", "d"]).await,
+        respuesta(":1~")
+    );
+    assert_eq!(cliente.ejecutar(&["GET", "d"]).await, respuesta("$1~v~"));
+    // Sin REPLACE, un destino existente no se sobrecribe.
+    cliente.ejecutar(&["SET", "d", "w"]).await;
+    assert_eq!(
+        cliente.ejecutar(&["COPY", "o", "d"]).await,
+        respuesta(":0~")
+    );
+    assert_eq!(cliente.ejecutar(&["GET", "d"]).await, respuesta("$1~w~"));
+    // RENAME traslada el valor y borra el origen.
+    assert_eq!(
+        cliente.ejecutar(&["RENAME", "o", "r"]).await,
+        respuesta("+OK~")
+    );
+    assert_eq!(cliente.ejecutar(&["EXISTS", "o"]).await, respuesta(":0~"));
+    assert_eq!(cliente.ejecutar(&["GET", "r"]).await, respuesta("$1~v~"));
+    // RENAMENX no renombra si el destino existe.
+    assert_eq!(
+        cliente.ejecutar(&["RENAMENX", "r", "d"]).await,
+        respuesta(":0~")
+    );
+    assert_eq!(cliente.ejecutar(&["EXISTS", "r"]).await, respuesta(":1~"));
+
+    token.cancel();
+}
+
+#[tokio::test]
+async fn el_ttl_absoluto_funciona_sobre_tcp() {
+    let (direccion, token) = servidor().await;
+    let mut cliente = Cliente::conectar(direccion).await;
+
+    let ahora = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let expiracion = ahora + 60;
+
+    cliente.ejecutar(&["SET", "k", "v"]).await;
+    let marca = expiracion.to_string();
+    assert_eq!(
+        cliente.ejecutar(&["EXPIREAT", "k", marca.as_str()]).await,
+        respuesta(":1~")
+    );
+    let devuelta = entero(&cliente.ejecutar(&["EXPIRETIME", "k"]).await);
+    assert!(
+        (expiracion as i64 - 1..=expiracion as i64 + 1).contains(&devuelta),
+        "expiracion inesperada: {devuelta}"
+    );
+    // PEXPIREAT trabaja en milisegundos.
+    let en_ms = (expiracion + 60) * 1000;
+    let marca_ms = en_ms.to_string();
+    assert_eq!(
+        cliente
+            .ejecutar(&["PEXPIREAT", "k", marca_ms.as_str()])
+            .await,
+        respuesta(":1~")
+    );
+    let devuelta_ms = entero(&cliente.ejecutar(&["PEXPIRETIME", "k"]).await);
+    assert!(
+        (en_ms as i64 - 1..=en_ms as i64 + 1).contains(&devuelta_ms),
+        "expiracion inesperada: {devuelta_ms}"
+    );
+    // PEXPIRE es relativo y en milisegundos.
+    assert_eq!(
+        cliente.ejecutar(&["PEXPIRE", "k", "60000"]).await,
+        respuesta(":1~")
+    );
+    assert_eq!(cliente.ejecutar(&["TTL", "k"]).await, respuesta(":60~"));
+
+    token.cancel();
+}
+
+#[tokio::test]
+async fn los_errores_de_los_comandos_nuevos_no_cierran_la_conexion() {
+    let (direccion, token) = servidor().await;
+    let mut cliente = Cliente::conectar(direccion).await;
+
+    assert_eq!(
+        cliente.ejecutar(&["SETRANGE", "k", "-1", "ab"]).await,
+        respuesta("-ERR offset is out of range~")
+    );
+    assert_eq!(
+        cliente.ejecutar(&["RENAME", "nope", "d"]).await,
+        respuesta("-ERR no such key~")
+    );
+    assert_eq!(
+        cliente
+            .ejecutar(&["GETEX", "k", "EX", "10", "PX", "1000"])
+            .await,
+        respuesta("-ERR syntax error~")
+    );
+    // La conexion sigue viva.
+    assert_eq!(cliente.ejecutar(&["PING"]).await, respuesta("+PONG~"));
+
+    token.cancel();
+}
