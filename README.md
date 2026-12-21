@@ -9,8 +9,9 @@ con `tokio`.
 - **Contadores**: `INCR`/`DECR` atómicos, sin Lost Update.
 - **Ciclo de vida**: apagado ordenado con `Ctrl+C` o `SIGTERM`.
 
-**Estado:** v0.2.0 publicado — 18 comandos, 240 tests. El crate esta en
+**Estado:** v0.3.0 publicado — 50 comandos, 404 tests. El crate esta en
 [crates.io](https://crates.io/crates/ember-cache) con el nombre `ember-cache`.
+En `develop`: a la altura del release — H16, H17 y H18 ya estan publicadas.
 
 **Comparativa con Redis:** [benchmarks y brecha de comandos](BENCHMARKS.md).
 
@@ -131,20 +132,72 @@ operador, y por eso el default no cambia.
 | `INCRBY <clave> <delta>` | entero | Suma el delta al contador. |
 | `DECRBY <clave> <delta>` | entero | Resta el delta al contador. |
 | `PERSIST <clave>` | `:1` / `:0` | Quita el TTL de la clave. |
-| `TYPE <clave>` | simple string | `string` o `none`. |
+| `TYPE <clave>` | simple string | `string`, `hash` o `none`. |
 | `DBSIZE` | entero | Cantidad de claves del keyspace; las expiradas no cuentan. |
 | `FLUSHDB` | `+OK` | Borra todas las claves. |
 | `MGET <clave> [<clave> ...]` | array | Un elemento por clave, en el orden pedido; `$-1` para las inexistentes. |
 | `MSET <clave> <valor> [<clave> <valor> ...]` | `+OK` | Escribe varias claves de una vez. |
+| `SCAN <cursor> [MATCH <patrón>] [COUNT <n>]` | array | Cursor (bulk string) y lote de claves; `COUNT` es una pista (10 por defecto). |
+| `KEYS <patrón>` | array | Todas las claves que casan con el patrón. O(keyspace). |
+| `RANDOMKEY` | bulk string o `$-1` | Una clave al azar del keyspace; bulk nil si está vacío. |
+| `APPEND <clave> <valor>` | entero | Longitud del valor tras el apend; **conserva** el TTL. |
+| `STRLEN <clave>` | entero | Longitud del valor; `0` si la clave no existe. |
+| `GETRANGE <clave> <inicio> <fin>` | bulk string | Tramo del valor; los índices negativos cuentan desde el final. Una clave inexistente devuelve un bulk **vacío**. |
+| `SETRANGE <clave> <offset> <valor>` | entero | Escribe por tramos y rellena con bytes nulos; devuelve la longitud resultante. |
+| `GETSET <clave> <valor>` | bulk string o `$-1` | Devuelve el valor anterior y escribe el nuevo; **quita** el TTL. |
+| `GETDEL <clave>` | bulk string o `$-1` | Devuelve el valor y **borra** la clave. |
+| `GETEX <clave> [EX <s> \| PX <ms> \| PERSIST]` | bulk string o `$-1` | Lee el valor y ajusta el TTL; `PERSIST` lo quita. |
+| `COPY <origen> <destino> [REPLACE]` | `:1` / `:0` | Copia el valor y el TTL; `REPLACE` sobrescribe el destino. |
+| `RENAME <origen> <destino>` | `+OK` | Traslada el valor y el TTL; sobrescribe el destino. |
+| `RENAMENX <origen> <destino>` | `:1` / `:0` | Renombra solo si el destino no existe. |
+| `EXPIREAT <clave> <segundos-unix>` | `:1` / `:0` | TTL **absoluto** en segundos Unix; un instante pasado borra la clave. |
+| `PEXPIREAT <clave> <milisegundos-unix>` | `:1` / `:0` | TTL absoluto en milisegundos Unix. |
+| `PEXPIRE <clave> <milisegundos>` | `:1` / `:0` | TTL relativo en milisegundos; con `≤ 0` borra la clave. |
+| `EXPIRETIME <clave>` | entero | Instante de expiración en segundos Unix; `-1` sin TTL, `-2` inexistente. |
+| `PEXPIRETIME <clave>` | entero | Instante de expiración en milisegundos Unix; mismos sentinelas. |
+| `HSET <clave> <campo> <valor> [<campo> <valor> ...]` | entero | Cantidad de campos **nuevos**: los que ya existían se sobrescriben y no cuentan. |
+| `HMSET <clave> <campo> <valor> [<campo> <valor> ...]` | `+OK` | Escribe varios campos de una vez. |
+| `HSETNX <clave> <campo> <valor>` | `:1` / `:0` | Escribe el campo solo si **no** existe; si ya existe, la clave queda intacta. |
+| `HGET <clave> <campo>` | bulk string o `$-1` | Valor del campo; bulk nil si el campo no existe. |
+| `HMGET <clave> <campo> [<campo> ...]` | array | Un elemento por campo, en el orden pedido; `$-1` para los que no existen. |
+| `HDEL <clave> <campo> [<campo> ...]` | entero | Cantidad de campos borrados. Con el **último**, la clave desaparece del keyspace. |
+| `HEXISTS <clave> <campo>` | `:1` / `:0` | Indica si el hash tiene ese campo. |
+| `HLEN <clave>` | entero | Cantidad de campos del hash; `0` si la clave no existe. |
+| `HSTRLEN <clave> <campo>` | entero | Longitud del valor del campo; `0` si el campo no existe. |
+| `HKEYS <clave>` | array | Los campos del hash, **ordenados por bytes**. |
+| `HVALS <clave>` | array | Los valores del hash, en el mismo orden que `HKEYS`. |
+| `HGETALL <clave>` | array | Campo y valor alternados, **ordenados por bytes**. |
+| `HINCRBY <clave> <campo> <delta>` | entero | Incrementa el contador del campo; lo crea si no existe. |
+| `HSCAN <clave> <cursor> [MATCH <patrón>] [COUNT <n>]` | array | Cursor (bulk string) y lote de campos; `COUNT` es una pista (10 por defecto). |
 
 `EX` y `PX` juntos son un error de sintaxis, y `NX` y `XX` también son excluyentes
 entre sí. Como en Redis, un `SET` con argumentos de más o con una opción sin valor responde
 `-ERR syntax error`. Con `NX` o `XX` la respuesta es `+OK` si se escribe y bulk nil
 (`$-1`) si no, y en ese caso la clave queda intacta.
 
+Un **hash** es un mapa de campo a valor. La clave del keyspace puede ser un string o un
+hash, nunca las dos cosas: si un comando de string o de contador se encuentra con un hash,
+responde `-WRONGTYPE Operation against a key holding the wrong kind of value` y el hash
+queda intacto. Es el único error de Ember con un código propio; el resto usa `-ERR`.
+
+`HSET` devuelve la cantidad de campos **nuevos** y `HMSET` devuelve `+OK`. `HGETALL`,
+`HKEYS`, `HVALS` y `HSCAN` devuelven los campos **ordenados por bytes**: la respuesta es
+reproducible y el cursor de `HSCAN` —la posición dentro de esos campos— es reanudable
+(L-14).
+
 `INCR`/`DECR` (y `INCRBY`/`DECRBY`) sobre un valor que no es un entero devuelven
 `-ERR value is not an integer or out of range`, y un desborde del rango de `i64` devuelve
 `-ERR increment or decrement would overflow`; en ambos casos la clave no se modifica.
+
+El **TTL absoluto** (`EXPIREAT`, `PEXPIREAT`, `EXPIRETIME`, `PEXPIRETIME`) habla en instantes
+Unix. Ember sigue expirando con un reloj **monotónico**: la conversión vive aislada en
+`src/reloj.rs`, el único módulo del crate que lee la hora del sistema, y el barrido de
+invariantes lo verifica (RNF-02.4).
+
+`COPY` y `RENAME` tocan dos claves que pueden estar en shards distintos: son atómicos dentro de
+un shard y **no** entre shards (L-1), como `DEL`/`EXISTS` multi-clave. `RENAME` de una clave
+inexistente responde `-ERR no such key`, y `COPY` con origen y destino iguales responde
+`-ERR source and destination objects are the same`.
 
 ## Ejemplos
 
@@ -160,6 +213,8 @@ redis-cli -p 6379 del k           # (integer) 1
 redis-cli -p 6379 set n v nx       # (integer) 1
 redis-cli -p 6379 type k           # string
 redis-cli -p 6379 mget k no-existe  # 1) "v" 2) (nil)
+redis-cli -p 6379 hset h campo valor  # (integer) 1
+redis-cli -p 6379 hgetall h          # 1) "campo" 2) "valor"
 ```
 
 Con el cliente propio:
@@ -173,6 +228,44 @@ ember-cache-cli --port 6379 DEL clave        # 1
 ember-cache-cli --port 6379 TYPE clave       # string
 ```
 
+## Iteración del keyspace
+
+`SCAN` recorre el keyspace por lotes, con un cursor opaco: el servidor devuelve el cursor y el
+cliente lo reenvía hasta que vuelve a ser `0`.
+
+```sh
+ember-cache-cli --port 6379 SCAN 0 COUNT 10
+ember-cache-cli --port 6379 SCAN 0 MATCH 'usuario:*'
+ember-cache-cli --port 6379 KEYS 'usuario:*'
+ember-cache-cli --port 6379 RANDOMKEY
+```
+
+- `SCAN <cursor> [MATCH <patrón>] [COUNT <n>]` devuelve un array de dos elementos: el cursor y el
+  lote de claves. `COUNT` es una pista (10 por defecto) y `MATCH` filtra por patrón glob.
+- `KEYS <patrón>` devuelve **todas** las claves que casan: es O(keyspace) y no se recomienda en
+  producción. `SCAN` es la alternativa.
+- `RANDOMKEY` devuelve una clave al azar del keyspace, o bulk nil si el keyspace está vacío.
+
+El patrón es el glob de Redis: `*` (cualquier secuencia), `?` (un carácter), `[abc]`, `[^abc]`,
+`[a-z]` y `\` como escape. La comparación es byte a byte.
+
+La iteración es **débilmente consistente**, como en Redis: una clave agregada durante el
+recorrido puede no aparecer, y una clave presente durante todo el recorrido no se omite salvo
+que el keyspace cambie bajo ella. Las claves expiradas son invisibles y se purgan al
+recorrerlas.
+
+## Órdenes inline
+
+Además del array RESP, el servidor acepta una **orden inline**: una línea de texto plano
+terminada en `\r\n`, como la que manda el `redis-cli` en modo interactivo.
+
+```sh
+printf 'PING\r\n' | nc 127.0.0.1 6379
+```
+
+Un argumento puede ir entre comillas dobles —dentro, el blanco es literal— y `\` escapa
+el byte siguiente. Una línea en blanco se ignora: no produce respuesta. Una línea de más de
+64 KiB es un error de protocolo y cierra la conexión.
 ## Cliente de linea de comandos
 
 El paquete trae tambien el binario `ember-cache-cli`, un cliente propio para hablar con un
@@ -220,6 +313,7 @@ main.rs       config (CLI > env > defaults) · bind · apagado ordenado
   ├── commands.rs  enum Command · parse_command · execute_command
   ├── store.rs     N shards · TTL · contadores atómicos · reloj inyectable
   ├── protocol.rs  framing incremental y encoders de respuesta
+  ├── reloj.rs     reloj de pared (la única lectura de `SystemTime` del crate)
   └── error.rs     taxonomía de errores
 ```
 
@@ -229,6 +323,8 @@ main.rs       config (CLI > env > defaults) · bind · apagado ordenado
   shard y un presupuesto acotado de inspecciones por tick.
 - **Reloj inyectable**: el store recibe un `Clock`; en producción es el reloj del sistema y en los
   tests uno manual, así los tiempos de expiración son deterministas y no dependen de `sleep`.
+  La expiración es siempre **monotónica**; el reloj de pared (`src/reloj.rs`) solo convierte los
+  instantes absolutos que pide el TTL absoluto.
 - **Contadores**: leer, parsear y escribir ocurren bajo el mismo lock del shard, con
   `checked_add`/`checked_sub`: dos incrementos concurrentes no se pierden.
 - **Protocolo**: el parser es incremental; un frame incompleto no descarta ni un byte del buffer.
@@ -243,6 +339,13 @@ main.rs       config (CLI > env > defaults) · bind · apagado ordenado
   servicio a la red sin cifrado.
 - **L-9**: un cliente lento acota su propia conexión (buffer de salida), pero el socket no tiene
   timeout de lectura.
+- **L-11**: `SCAN` ordena las claves de cada shard en cada llamada: `O(m log m)` por shard.
+- **L-12**: `KEYS` es O(keyspace) y devuelve el keyspace entero: no se recomienda en producción.
+- **L-13**: el TTL absoluto se traduce con la hora del sistema: un `EXPIREAT` calculado por el
+  cliente puede quedar desfasado si el reloj del sistema se mueve. Los TTL ya fijados siguen
+  siendo monotónicos.
+- **L-14**: `HGETALL`, `HKEYS`, `HVALS` y `HSCAN` ordenan los campos del hash: `O(n log n)`
+  por llamada, con `n` la cantidad de campos.
 
 La lista completa, con severidad y plan para cada punto, está en el paquete de spec local:
 `specs/design.md` § 11. Ese directorio **no se versiona**: es documentación de trabajo del MVP.

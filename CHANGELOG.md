@@ -4,6 +4,61 @@ Registro de los cambios de Ember. El formato sigue
 [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) y el versionado
 [semántico](https://semver.org/lang/es/).
 
+## 0.3.0 - 2026-12-21
+
+Tercer release de Ember. Suma tres historias de Redis que faltaban —la iteración del
+keyspace, la familia de strings con TTL absoluto y la familia hash— y consolida el crate
+como `ember-cache` 0.3.0.
+
+Estado del release: 50 comandos, 404 tests, sin dependencias fuera de `bytes`, `thiserror`,
+`tokio` y `tokio-util`. El crate publica dos binarios: `ember` (el servidor) y
+`ember-cache-cli` (el cliente); la biblioteca conserva el nombre `ember`.
+
+**Ruptura de API de la biblioteca.** El valor de una clave del store pasó de ser un `Bytes`
+a ser el enum `Valor` (`Texto` o `Hash`), y nueve accesores (`set_with`, `get_many`,
+`set_many`, `append`, `str_len`, `get_range`, `get_set`, `get_del`, `get_ex`) ahora
+devuelven `Result` para poder rechazar un hash con `Err(EmberError::WrongType)`. El
+**servidor** y el **cliente** no cambian de comportamiento: la ruptura es solo para quien
+use la biblioteca como biblioteca. Por eso el release es **0.3.0** y no 0.2.1.
+
+### Added
+
+- **H18 — La familia hash** ([#25](https://github.com/cesarzambranod/ember/pull/25)):
+  `HSET`, `HGET`, `HDEL`, `HEXISTS`, `HLEN`, `HGETALL`, `HMGET`, `HMSET`, `HINCRBY` y `HSCAN`,
+  más `HSETNX`, `HKEYS`, `HVALS` y `HSTRLEN`, con la semántica de Redis. El hash **no** es un
+  segundo keyspace: el valor de una clave es un string o un hash, nunca las dos cosas, así que
+  la expiración, el índice de TTL, el barrido, `DEL`, `EXISTS`, `TTL`, `DBSIZE`, `KEYS` y
+  `SCAN` funcionan igual que con un string. Un comando de string o de contador que se
+  encuentra con un hash responde
+  `-WRONGTYPE Operation against a key holding the wrong kind of value`: es el primer error de
+  Ember con un código propio, el resto usa `-ERR`. `HGETALL`, `HKEYS`, `HVALS` y `HSCAN`
+  devuelven los campos ordenados por bytes, lo que hace la respuesta reproducible y el cursor
+  de `HSCAN` reanudable (L-14).
+- **H17 — Strings avanzados y TTL absoluto** ([#24](https://github.com/cesarzambranod/ember/pull/24)):
+  la familia de strings de Redis (`APPEND`, `STRLEN`, `GETRANGE`, `SETRANGE`, `GETSET`, `GETDEL`,
+  `GETEX`), la de copiar y renombrar (`COPY`, `RENAME`, `RENAMENX`) y la de TTL absoluto
+  (`EXPIREAT`, `PEXPIREAT`, `PEXPIRE`, `EXPIRETIME`, `PEXPIRETIME`), con la semántica exacta de
+  Redis. El TTL absoluto habla en instantes Unix, así que la conversión vive aislada en el
+  módulo nuevo `src/reloj.rs`: la expiración sigue siendo monotónica y ese módulo es el único
+  que lee la hora del sistema.
+- **H16 — Iteración del keyspace: `SCAN`, `KEYS` y `RANDOMKEY`, y órdenes inline** ([#23](https://github.com/cesarzambranod/ember/pull/23)):
+  `SCAN` con cursor opaco, `MATCH` y `COUNT`; `KEYS` con patrón glob; y `RANDOMKEY`, que
+  sortea una clave uniforme del keyspace con un generador propio (sin dependencias nuevas).
+  El glob de Redis (`*`, `?`, `[abc]`, `[^abc]`, `[a-z]` y escapes) vive en el módulo nuevo
+  `src/pattern.rs`. El protocolo además acepta **órdenes inline** —una línea de texto plano,
+  como la que manda el `redis-cli` en modo interactivo— y una línea en blanco se ignora sin
+  responder.
+
+### Changed
+
+- El valor de una clave del store pasó de ser un `Bytes` a ser un enum con las variantes `Texto`
+  y `Hash`. Los accesores que pueden encontrarse con un hash devuelven
+  `Err(EmberError::WrongType)` en lugar de un valor: es un cambio de la API de la biblioteca.
+- Un prefijo que no sea `*` ya no es un error de protocolo: es una orden inline. Un array RESP
+  malformado sigue siéndolo.
+- El barrido de invariantes ahora exige que el reloj de pared (`SystemTime`) aparezca **solo** en
+  `src/reloj.rs`, y con una única lectura: la excepción es más estrecha que antes.
+
 ## 0.2.0 - 2026-12-20
 
 Segundo release de Ember. El crate pasa a publicarse en crates.io con el nombre

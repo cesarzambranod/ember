@@ -31,6 +31,14 @@ pub enum EmberError {
     #[error("syntax error")]
     Syntax,
 
+    /// Cursor de `SCAN` que no es un entero decimal.
+    #[error("invalid cursor")]
+    InvalidCursor,
+
+    /// `COUNT` de `SCAN` que no es positivo.
+    #[error("COUNT must be > 0")]
+    InvalidCount,
+
     /// El valor almacenado no es un entero `i64` válido.
     #[error("value is not an integer or out of range")]
     NotAnInteger,
@@ -45,6 +53,28 @@ pub enum EmberError {
         /// Nombre canónico del comando, en mayúsculas.
         command: &'static str,
     },
+
+    /// Origen inexistente en `COPY`, `RENAME` o `RENAMENX`.
+    #[error("no such key")]
+    NoSuchKey,
+
+    /// `SETRANGE` con un offset negativo.
+    #[error("offset is out of range")]
+    OffsetOutOfRange,
+
+    /// `COPY` con origen y destino iguales.
+    #[error("source and destination objects are the same")]
+    SameSourceAndDestination,
+
+    /// El string resultante supera el tamano maximo permitido.
+    #[error("string exceeds maximum allowed size (proto-max-bulk-len)")]
+    StringTooLong,
+
+    /// La clave existe con otro tipo: un hash donde se esperaba un string.
+    ///
+    /// Redis responde con el codigo `WRONGTYPE` y no con `ERR` (RNF-04.6).
+    #[error("Operation against a key holding the wrong kind of value")]
+    WrongType,
 
     /// Fallo de entrada/salida del socket o del store.
     #[error("io error: {0}")]
@@ -85,6 +115,16 @@ mod tests {
     }
 
     #[test]
+    fn display_invalid_cursor_coincide_con_redis() {
+        assert_eq!(EmberError::InvalidCursor.to_string(), "invalid cursor");
+    }
+
+    #[test]
+    fn display_invalid_count_coincide_con_redis() {
+        assert_eq!(EmberError::InvalidCount.to_string(), "COUNT must be > 0");
+    }
+
+    #[test]
     fn display_not_an_integer_coincide_textualmente_con_redis() {
         assert_eq!(
             EmberError::NotAnInteger.to_string(),
@@ -104,6 +144,43 @@ mod tests {
     fn display_invalid_expire_time_usa_el_nombre_canonico() {
         let err = EmberError::InvalidExpireTime { command: "SET" };
         assert_eq!(err.to_string(), "invalid expire time in 'SET' command");
+    }
+
+    #[test]
+    fn display_no_such_key_coincide_con_redis() {
+        assert_eq!(EmberError::NoSuchKey.to_string(), "no such key");
+    }
+
+    #[test]
+    fn display_offset_out_of_range_coincide_con_redis() {
+        assert_eq!(
+            EmberError::OffsetOutOfRange.to_string(),
+            "offset is out of range"
+        );
+    }
+
+    #[test]
+    fn display_same_source_and_destination_coincide_con_redis() {
+        assert_eq!(
+            EmberError::SameSourceAndDestination.to_string(),
+            "source and destination objects are the same"
+        );
+    }
+
+    #[test]
+    fn display_string_too_long_coincide_con_redis() {
+        assert_eq!(
+            EmberError::StringTooLong.to_string(),
+            "string exceeds maximum allowed size (proto-max-bulk-len)"
+        );
+    }
+
+    #[test]
+    fn display_wrong_type_coincide_con_redis() {
+        assert_eq!(
+            EmberError::WrongType.to_string(),
+            "Operation against a key holding the wrong kind of value"
+        );
     }
 
     #[test]

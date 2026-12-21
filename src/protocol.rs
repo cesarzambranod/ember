@@ -20,6 +20,12 @@ use crate::error::EmberError;
 /// (RF-01.11).
 pub const MAX_BULK_LEN: usize = 64 * 1024 * 1024;
 
+/// Longitud maxima de una orden inline (64 KiB).
+///
+/// Es el equivalente del `PROTO_INLINE_MAX_SIZE` de Redis: una linea inline mas
+/// larga es un error de protocolo (RF-01.16).
+pub const MAX_INLINE_LEN: usize = 64 * 1024;
+
 /// Longitud máxima de una línea de cabecera (`*<n>\r\n` o `$<len>\r\n`).
 ///
 /// Es una salvaguarda de seguridad: sin ella, un cliente podría acumular
@@ -88,11 +94,54 @@ pub fn encode_bulk_array(elementos: &[Option<Bytes>]) -> Bytes {
     out.freeze()
 }
 
+/// Codifica un array de bulk strings: `*<n>\r\n` seguido de cada elemento.
+///
+/// A diferencia de `encode_bulk_array`, ningun elemento es bulk nil: es el
+/// encoder de `KEYS` y del lote de `SCAN` (RF-09.1, RF-09.5).
+pub fn encode_bulk_strings(elementos: &[Bytes]) -> Bytes {
+    let mut out = BytesMut::with_capacity(16 * elementos.len() + 16);
+    out.put_u8(b'*');
+    push_u64(&mut out, elementos.len() as u64);
+    out.put_slice(b"\r\n");
+    for elemento in elementos {
+        out.put_u8(b'$');
+        push_u64(&mut out, elemento.len() as u64);
+        out.put_slice(b"\r\n");
+        out.put_slice(elemento);
+        out.put_slice(b"\r\n");
+    }
+    out.freeze()
+}
+
+/// Codifica un array de frames ya serializados: `*<n>\r\n` seguido de cada frame.
+///
+/// Es el encoder de la respuesta de `SCAN`: un array de dos elementos, el cursor
+/// y el lote de claves (RF-09.1).
+pub fn encode_array(frames: &[Bytes]) -> Bytes {
+    let mut out = BytesMut::with_capacity(16 * frames.len() + 16);
+    out.put_u8(b'*');
+    push_u64(&mut out, frames.len() as u64);
+    out.put_slice(b"\r\n");
+    for frame in frames {
+        out.put_slice(frame);
+    }
+    out.freeze()
+}
 /// Codifica un error: `-ERR <mensaje>\r\n` (RF-01.8).
 pub fn encode_error(message: &str) -> Bytes {
-    let mut out = BytesMut::with_capacity(message.len() + 8);
-    out.put_slice(b"-ERR ");
-    out.put_slice(message.as_bytes());
+    encode_error_con_codigo("ERR", message)
+}
+
+/// Codifica un error con su codigo: `-<codigo> <mensaje>\r\n`.
+///
+/// Redis usa `ERR` para casi todo, pero `WRONGTYPE` lleva su propio codigo
+/// (RF-02.63, RNF-04.6).
+pub fn encode_error_con_codigo(codigo: &str, mensaje: &str) -> Bytes {
+    let mut out = BytesMut::with_capacity(codigo.len() + mensaje.len() + 8);
+    out.put_slice(b"-");
+    out.put_slice(codigo.as_bytes());
+    out.put_slice(b" ");
+    out.put_slice(mensaje.as_bytes());
     out.put_slice(b"\r\n");
     out.freeze()
 }
@@ -120,6 +169,111 @@ pub fn try_parse_array_of_bulk_strings(
     }
 }
 
+/// El resultado de intentar leer un comando del buffer de entrada.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ComandoLeido {
+    /// Una orden completa: los argumentos, con el nombre del comando primero.
+    Orden(Vec<Bytes>),
+    /// Una linea inline en blanco: se ignora y no se responde (RF-01.15).
+    Ignorar,
+}
+
+/// Intenta leer un comando del buffer: un array RESP o una orden inline.
+///
+/// El prefijo decide: `*` es un array RESP y cualquier otro byte es una orden
+/// inline (RF-01.4, RF-01.13). Un frame incompleto no consume nada.
+pub fn try_parse_command(buf: &mut BytesMut) -> Result<Option<ComandoLeido>, EmberError> {
+    match buf.first() {
+        None => Ok(None),
+        Some(b'*') => Ok(try_parse_array_of_bulk_strings(buf)?.map(ComandoLeido::Orden)),
+        Some(_) => try_parse_inline(buf),
+    }
+}
+
+/// Intenta leer una orden inline del buffer.
+///
+/// La linea termina en `\n`; el `\r` anterior, si esta, es parte del
+/// terminador (RF-01.13). Una linea sin terminador todavia no consume nada
+/// (RF-01.17).
+fn try_parse_inline(buf: &mut BytesMut) -> Result<Option<ComandoLeido>, EmberError> {
+    let Some(fin) = buf.iter().position(|&byte| byte == b'\n') else {
+        if buf.len() > MAX_INLINE_LEN {
+            return Err(EmberError::Protocol(
+                "orden inline demasiado larga".to_string(),
+            ));
+        }
+        return Ok(None);
+    };
+    if fin > MAX_INLINE_LEN {
+        return Err(EmberError::Protocol(
+            "orden inline demasiado larga".to_string(),
+        ));
+    }
+
+    // La linea va del inicio del buffer hasta el salto de linea.
+    let mut linea = buf.split_to(fin + 1);
+    linea.truncate(fin);
+    if linea.last() == Some(&b'\r') {
+        linea.truncate(fin - 1);
+    }
+
+    let argumentos = partir_linea(&linea)?;
+    if argumentos.is_empty() {
+        // Una linea en blanco se ignora: no hay respuesta (RF-01.15).
+        return Ok(Some(ComandoLeido::Ignorar));
+    }
+    Ok(Some(ComandoLeido::Orden(argumentos)))
+}
+
+/// Parte una linea inline en sus argumentos.
+///
+/// Separa por blancos, admite argumentos entre comillas dobles y trata `\\` como
+/// escape del byte siguiente (RF-01.14).
+fn partir_linea(linea: &[u8]) -> Result<Vec<Bytes>, EmberError> {
+    let mut argumentos: Vec<Bytes> = Vec::new();
+    let mut actual: Vec<u8> = Vec::new();
+    let mut en_cadena = false;
+    let mut hay_token = false;
+    let mut indice = 0usize;
+
+    while indice < linea.len() {
+        let byte = linea[indice];
+        if byte == b'\\' && indice + 1 < linea.len() {
+            actual.push(linea[indice + 1]);
+            hay_token = true;
+            indice += 2;
+            continue;
+        }
+        if byte == b'"' {
+            en_cadena = !en_cadena;
+            hay_token = true;
+            indice += 1;
+            continue;
+        }
+        if !en_cadena && (byte == b' ' || byte == b'\t') {
+            if hay_token {
+                argumentos.push(Bytes::copy_from_slice(&actual));
+                actual.clear();
+                hay_token = false;
+            }
+            indice += 1;
+            continue;
+        }
+        actual.push(byte);
+        hay_token = true;
+        indice += 1;
+    }
+
+    if en_cadena {
+        return Err(EmberError::Protocol(
+            "comillas sin cerrar en la orden inline".to_string(),
+        ));
+    }
+    if hay_token {
+        argumentos.push(Bytes::copy_from_slice(&actual));
+    }
+    Ok(argumentos)
+}
 /// Frame completo, todavía sin consumir del buffer.
 struct Frame {
     /// Cantidad de bytes que ocupa el frame.
@@ -866,5 +1020,100 @@ mod tests {
             try_parse_response(&mut buf),
             Err(EmberError::Protocol(_))
         ));
+    }
+
+    // ------------------------------------------------------- comandos inline
+
+    /// Parsea un comando con el dispatcher y devuelve el resultado con el resto.
+    fn parse_comando(data: &[u8]) -> (Result<Option<ComandoLeido>, EmberError>, BytesMut) {
+        let mut buf = BytesMut::from(data);
+        let outcome = try_parse_command(&mut buf);
+        (outcome, buf)
+    }
+
+    /// Los argumentos de una orden inline parseada.
+    fn argumentos_inline(data: &[u8]) -> Option<Vec<Vec<u8>>> {
+        match parse_comando(data).0 {
+            Ok(Some(ComandoLeido::Orden(args))) => {
+                Some(args.iter().map(|arg| arg.to_vec()).collect())
+            }
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn una_orden_inline_se_parsea_en_sus_argumentos() {
+        assert_eq!(argumentos_inline(b"PING\r\n"), Some(vec![b"PING".to_vec()]));
+    }
+
+    #[test]
+    fn la_orden_inline_se_parte_en_argumentos() {
+        assert_eq!(
+            argumentos_inline(b"SET clave valor\r\n"),
+            Some(vec![b"SET".to_vec(), b"clave".to_vec(), b"valor".to_vec()])
+        );
+    }
+
+    #[test]
+    fn una_orden_inline_incompleta_no_consume_nada() {
+        let (outcome, buf) = parse_comando(b"PING");
+        assert!(matches!(outcome, Ok(None)));
+        assert_eq!(buf.as_ref(), b"PING");
+    }
+
+    #[test]
+    fn una_linea_inline_en_blanco_se_ignora() {
+        let (outcome, buf) = parse_comando(b"\r\n");
+        assert!(matches!(outcome, Ok(Some(ComandoLeido::Ignorar))));
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn un_argumento_entre_comillas_conserva_los_blancos() {
+        assert_eq!(
+            argumentos_inline(b"SET \"clave con espacios\" valor\r\n"),
+            Some(vec![
+                b"SET".to_vec(),
+                b"clave con espacios".to_vec(),
+                b"valor".to_vec(),
+            ])
+        );
+    }
+
+    #[test]
+    fn el_escape_hace_literal_al_siguiente_byte() {
+        assert_eq!(
+            argumentos_inline(b"SET clave\\ con\\ espacio valor\r\n"),
+            Some(vec![
+                b"SET".to_vec(),
+                b"clave con espacio".to_vec(),
+                b"valor".to_vec(),
+            ])
+        );
+    }
+
+    #[test]
+    fn unas_comillas_sin_cerrar_son_un_error_de_protocolo() {
+        let (outcome, _) = parse_comando(b"SET \"clave\r\n");
+        assert!(matches!(outcome, Err(EmberError::Protocol(_))));
+    }
+
+    #[test]
+    fn una_orden_inline_demasiado_larga_es_un_error_de_protocolo() {
+        let mut buf = BytesMut::from(&vec![b'x'; MAX_INLINE_LEN + 2][..]);
+        assert!(matches!(
+            try_parse_command(&mut buf),
+            Err(EmberError::Protocol(_))
+        ));
+    }
+
+    #[test]
+    fn el_dispatcher_parte_un_array_resp_como_antes() {
+        let (outcome, _) = parse_comando(b"*1\r\n$4\r\nPING\r\n");
+        assert_eq!(
+            argumentos_inline(b"*1\r\n$4\r\nPING\r\n"),
+            Some(vec![b"PING".to_vec()])
+        );
+        assert!(matches!(outcome, Ok(Some(ComandoLeido::Orden(_)))));
     }
 }

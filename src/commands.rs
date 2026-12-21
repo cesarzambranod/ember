@@ -19,11 +19,17 @@ use std::time::Duration;
 use bytes::Bytes;
 
 use crate::error::EmberError;
+use crate::pattern::Pattern;
 use crate::protocol::{
-    encode_bulk, encode_bulk_array, encode_bulk_nil, encode_error, encode_integer,
-    encode_simple_string,
+    encode_array, encode_bulk, encode_bulk_array, encode_bulk_nil, encode_bulk_strings,
+    encode_error, encode_error_con_codigo, encode_integer, encode_simple_string,
 };
-use crate::store::{EmberStore, SetOptions, Ttl};
+use crate::store::{EmberStore, Lectura, SetOptions, Ttl, TtlAbsoluto};
+
+/// Cantidad de claves que trae un lote de `SCAN` si no se pide otra.
+///
+/// Es el default de Redis: `COUNT` es una pista, no una garantia (RF-09.3).
+const DEFAULT_SCAN_COUNT: usize = 10;
 
 /// Un comando del protocolo, ya parseado y validado.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -124,6 +130,225 @@ pub enum Command {
         /// Pares clave-valor a escribir.
         pares: Vec<(Bytes, Bytes)>,
     },
+    /// `SCAN <cursor> [MATCH <patrón>] [COUNT <n>]`.
+    Scan {
+        /// Cursor de la iteración; es opaco para el cliente (RF-09.2).
+        cursor: u64,
+        /// Patrón opcional que filtra el lote (RF-09.4).
+        pattern: Option<Pattern>,
+        /// Cantidad máxima de claves del lote (RF-09.3).
+        count: usize,
+    },
+    /// `KEYS <patrón>`.
+    Keys {
+        /// Patrón que filtran las claves (RF-09.5).
+        pattern: Pattern,
+    },
+    /// `APPEND <clave> <valor>`.
+    Append {
+        /// Clave a la que concatenar.
+        key: Bytes,
+        /// Valor a concatenar al final.
+        value: Bytes,
+    },
+    /// `STRLEN <clave>`.
+    StrLen {
+        /// Clave a medir.
+        key: Bytes,
+    },
+    /// `GETRANGE <clave> <inicio> <fin>`.
+    GetRange {
+        /// Clave a leer.
+        key: Bytes,
+        /// Indice inicial; los negativos cuentan desde el final.
+        start: i64,
+        /// Indice final; los negativos cuentan desde el final.
+        end: i64,
+    },
+    /// `SETRANGE <clave> <offset> <valor>`.
+    SetRange {
+        /// Clave a escribir.
+        key: Bytes,
+        /// Offset de escritura; nunca negativo.
+        offset: u64,
+        /// Valor a escribir.
+        value: Bytes,
+    },
+    /// `GETSET <clave> <valor>`.
+    GetSet {
+        /// Clave a leer y escribir.
+        key: Bytes,
+        /// Valor nuevo.
+        value: Bytes,
+    },
+    /// `GETDEL <clave>`.
+    GetDel {
+        /// Clave a leer y borrar.
+        key: Bytes,
+    },
+    /// `GETEX <clave> [EX <segundos> | PX <milisegundos> | PERSIST]`.
+    GetEx {
+        /// Clave a leer.
+        key: Bytes,
+        /// TTL a fijar; `None` si la opcion no lo cambia.
+        ttl: Option<Duration>,
+        /// `PERSIST`: quitar el TTL.
+        persist: bool,
+    },
+    /// `COPY <origen> <destino> [REPLACE]`.
+    Copy {
+        /// Clave de origen.
+        source: Bytes,
+        /// Clave de destino.
+        destination: Bytes,
+        /// `REPLACE`: sobrescribir el destino.
+        replace: bool,
+    },
+    /// `RENAME <origen> <destino>`.
+    Rename {
+        /// Clave de origen.
+        source: Bytes,
+        /// Clave de destino.
+        destination: Bytes,
+    },
+    /// `RENAMENX <origen> <destino>`.
+    RenameNx {
+        /// Clave de origen.
+        source: Bytes,
+        /// Clave de destino.
+        destination: Bytes,
+    },
+    /// `EXPIREAT <clave> <segundos-unix>`.
+    ExpireAt {
+        /// Clave a expirar.
+        key: Bytes,
+        /// Instante de expiracion en segundos Unix.
+        unix_seconds: i64,
+    },
+    /// `PEXPIREAT <clave> <milisegundos-unix>`.
+    PExpireAt {
+        /// Clave a expirar.
+        key: Bytes,
+        /// Instante de expiracion en milisegundos Unix.
+        unix_millis: i64,
+    },
+    /// `PEXPIRE <clave> <milisegundos>`.
+    PExpire {
+        /// Clave a expirar.
+        key: Bytes,
+        /// TTL relativo en milisegundos.
+        ttl: Duration,
+    },
+    /// `EXPIRETIME <clave>`.
+    ExpireTime {
+        /// Clave a consultar.
+        key: Bytes,
+    },
+    /// `PEXPIRETIME <clave>`.
+    PExpireTime {
+        /// Clave a consultar.
+        key: Bytes,
+    },
+    /// `HSET <clave> <campo> <valor> [<campo> <valor> ...]`.
+    HSet {
+        /// Clave del hash.
+        key: Bytes,
+        /// Pares campo-valor a escribir.
+        pares: Vec<(Bytes, Bytes)>,
+    },
+    /// `HSETNX <clave> <campo> <valor>`.
+    HSetNx {
+        /// Clave del hash.
+        key: Bytes,
+        /// Campo a escribir.
+        campo: Bytes,
+        /// Valor del campo.
+        valor: Bytes,
+    },
+    /// `HGET <clave> <campo>`.
+    HGet {
+        /// Clave del hash.
+        key: Bytes,
+        /// Campo a leer.
+        campo: Bytes,
+    },
+    /// `HMGET <clave> <campo> [<campo> ...]`.
+    HMGet {
+        /// Clave del hash.
+        key: Bytes,
+        /// Campos a leer, en el orden pedido.
+        campos: Vec<Bytes>,
+    },
+    /// `HDEL <clave> <campo> [<campo> ...]`.
+    HDel {
+        /// Clave del hash.
+        key: Bytes,
+        /// Campos a borrar.
+        campos: Vec<Bytes>,
+    },
+    /// `HEXISTS <clave> <campo>`.
+    HExists {
+        /// Clave del hash.
+        key: Bytes,
+        /// Campo a consultar.
+        campo: Bytes,
+    },
+    /// `HLEN <clave>`.
+    HLen {
+        /// Clave del hash.
+        key: Bytes,
+    },
+    /// `HSTRLEN <clave> <campo>`.
+    HStrLen {
+        /// Clave del hash.
+        key: Bytes,
+        /// Campo a medir.
+        campo: Bytes,
+    },
+    /// `HKEYS <clave>`.
+    HKeys {
+        /// Clave del hash.
+        key: Bytes,
+    },
+    /// `HVALS <clave>`.
+    HVals {
+        /// Clave del hash.
+        key: Bytes,
+    },
+    /// `HGETALL <clave>`.
+    HGetAll {
+        /// Clave del hash.
+        key: Bytes,
+    },
+    /// `HMSET <clave> <campo> <valor> [<campo> <valor> ...]`.
+    HMSet {
+        /// Clave del hash.
+        key: Bytes,
+        /// Pares campo-valor a escribir.
+        pares: Vec<(Bytes, Bytes)>,
+    },
+    /// `HINCRBY <clave> <campo> <delta>`.
+    HIncrBy {
+        /// Clave del hash.
+        key: Bytes,
+        /// Campo del contador.
+        campo: Bytes,
+        /// Delta a sumar.
+        delta: i64,
+    },
+    /// `HSCAN <clave> <cursor> [MATCH <patrón>] [COUNT <n>]`.
+    HScan {
+        /// Clave del hash.
+        key: Bytes,
+        /// Cursor de la iteración; es opaco para el cliente (RF-02.58).
+        cursor: u64,
+        /// Patrón opcional que filtra el lote.
+        pattern: Option<Pattern>,
+        /// Cantidad máxima de campos del lote.
+        count: usize,
+    },
+    /// `RANDOMKEY`.
+    RandomKey,
 }
 
 /// Parsea un comando a partir de los elementos del array RESP.
@@ -313,9 +538,373 @@ pub fn parse_command(args: &[Bytes]) -> Result<Command, EmberError> {
         return Ok(Command::MSet { pares });
     }
 
+    if nombre.eq_ignore_ascii_case("SCAN") {
+        return parse_scan(argumentos);
+    }
+
+    if nombre.eq_ignore_ascii_case("KEYS") {
+        return match argumentos.len() {
+            1 => Ok(Command::Keys {
+                pattern: Pattern::new(&argumentos[0]),
+            }),
+            _ => Err(EmberError::WrongArity { command: "KEYS" }),
+        };
+    }
+
+    if nombre.eq_ignore_ascii_case("RANDOMKEY") {
+        return match argumentos.len() {
+            0 => Ok(Command::RandomKey),
+            _ => Err(EmberError::WrongArity {
+                command: "RANDOMKEY",
+            }),
+        };
+    }
+
+    if nombre.eq_ignore_ascii_case("APPEND") {
+        return match argumentos.len() {
+            2 => Ok(Command::Append {
+                key: argumentos[0].clone(),
+                value: argumentos[1].clone(),
+            }),
+            _ => Err(EmberError::WrongArity { command: "APPEND" }),
+        };
+    }
+
+    if nombre.eq_ignore_ascii_case("STRLEN") {
+        return match argumentos.len() {
+            1 => Ok(Command::StrLen {
+                key: argumentos[0].clone(),
+            }),
+            _ => Err(EmberError::WrongArity { command: "STRLEN" }),
+        };
+    }
+
+    if nombre.eq_ignore_ascii_case("GETRANGE") {
+        return match argumentos.len() {
+            3 => Ok(Command::GetRange {
+                key: argumentos[0].clone(),
+                start: parse_indice(&argumentos[1])?,
+                end: parse_indice(&argumentos[2])?,
+            }),
+            _ => Err(EmberError::WrongArity {
+                command: "GETRANGE",
+            }),
+        };
+    }
+
+    if nombre.eq_ignore_ascii_case("SETRANGE") {
+        return match argumentos.len() {
+            3 => Ok(Command::SetRange {
+                key: argumentos[0].clone(),
+                offset: parse_offset(&argumentos[1])?,
+                value: argumentos[2].clone(),
+            }),
+            _ => Err(EmberError::WrongArity {
+                command: "SETRANGE",
+            }),
+        };
+    }
+
+    if nombre.eq_ignore_ascii_case("GETSET") {
+        return match argumentos.len() {
+            2 => Ok(Command::GetSet {
+                key: argumentos[0].clone(),
+                value: argumentos[1].clone(),
+            }),
+            _ => Err(EmberError::WrongArity { command: "GETSET" }),
+        };
+    }
+
+    if nombre.eq_ignore_ascii_case("GETDEL") {
+        return match argumentos.len() {
+            1 => Ok(Command::GetDel {
+                key: argumentos[0].clone(),
+            }),
+            _ => Err(EmberError::WrongArity { command: "GETDEL" }),
+        };
+    }
+
+    if nombre.eq_ignore_ascii_case("GETEX") {
+        return parse_getex(argumentos);
+    }
+
+    if nombre.eq_ignore_ascii_case("COPY") {
+        return parse_copy(argumentos);
+    }
+
+    if nombre.eq_ignore_ascii_case("RENAME") {
+        return match argumentos.len() {
+            2 => Ok(Command::Rename {
+                source: argumentos[0].clone(),
+                destination: argumentos[1].clone(),
+            }),
+            _ => Err(EmberError::WrongArity { command: "RENAME" }),
+        };
+    }
+
+    if nombre.eq_ignore_ascii_case("RENAMENX") {
+        return match argumentos.len() {
+            2 => Ok(Command::RenameNx {
+                source: argumentos[0].clone(),
+                destination: argumentos[1].clone(),
+            }),
+            _ => Err(EmberError::WrongArity {
+                command: "RENAMENX",
+            }),
+        };
+    }
+
+    if nombre.eq_ignore_ascii_case("EXPIREAT") {
+        return match argumentos.len() {
+            2 => Ok(Command::ExpireAt {
+                key: argumentos[0].clone(),
+                unix_seconds: parse_indice(&argumentos[1])?,
+            }),
+            _ => Err(EmberError::WrongArity {
+                command: "EXPIREAT",
+            }),
+        };
+    }
+
+    if nombre.eq_ignore_ascii_case("PEXPIREAT") {
+        return match argumentos.len() {
+            2 => Ok(Command::PExpireAt {
+                key: argumentos[0].clone(),
+                unix_millis: parse_indice(&argumentos[1])?,
+            }),
+            _ => Err(EmberError::WrongArity {
+                command: "PEXPIREAT",
+            }),
+        };
+    }
+
+    if nombre.eq_ignore_ascii_case("PEXPIRE") {
+        return match argumentos.len() {
+            2 => {
+                let milisegundos = parse_indice(&argumentos[1])?;
+                // Un plazo <= 0 borra la clave, como en EXPIRE (RF-02.45).
+                let ttl = Duration::from_millis(u64::try_from(milisegundos).unwrap_or(0));
+                Ok(Command::PExpire {
+                    key: argumentos[0].clone(),
+                    ttl,
+                })
+            }
+            _ => Err(EmberError::WrongArity { command: "PEXPIRE" }),
+        };
+    }
+
+    if nombre.eq_ignore_ascii_case("EXPIRETIME") {
+        return match argumentos.len() {
+            1 => Ok(Command::ExpireTime {
+                key: argumentos[0].clone(),
+            }),
+            _ => Err(EmberError::WrongArity {
+                command: "EXPIRETIME",
+            }),
+        };
+    }
+
+    if nombre.eq_ignore_ascii_case("PEXPIRETIME") {
+        return match argumentos.len() {
+            1 => Ok(Command::PExpireTime {
+                key: argumentos[0].clone(),
+            }),
+            _ => Err(EmberError::WrongArity {
+                command: "PEXPIRETIME",
+            }),
+        };
+    }
+
+    if nombre.eq_ignore_ascii_case("HSET") {
+        return match argumentos.len() {
+            0 | 1 => Err(EmberError::WrongArity { command: "HSET" }),
+            _ => Ok(Command::HSet {
+                key: argumentos[0].clone(),
+                pares: parse_pares_hash(&argumentos[1..], "HSET")?,
+            }),
+        };
+    }
+
+    if nombre.eq_ignore_ascii_case("HMSET") {
+        return match argumentos.len() {
+            0 | 1 => Err(EmberError::WrongArity { command: "HMSET" }),
+            _ => Ok(Command::HMSet {
+                key: argumentos[0].clone(),
+                pares: parse_pares_hash(&argumentos[1..], "HMSET")?,
+            }),
+        };
+    }
+
+    if nombre.eq_ignore_ascii_case("HSETNX") {
+        return match argumentos.len() {
+            3 => Ok(Command::HSetNx {
+                key: argumentos[0].clone(),
+                campo: argumentos[1].clone(),
+                valor: argumentos[2].clone(),
+            }),
+            _ => Err(EmberError::WrongArity { command: "HSETNX" }),
+        };
+    }
+
+    if nombre.eq_ignore_ascii_case("HGET") {
+        return match argumentos.len() {
+            2 => Ok(Command::HGet {
+                key: argumentos[0].clone(),
+                campo: argumentos[1].clone(),
+            }),
+            _ => Err(EmberError::WrongArity { command: "HGET" }),
+        };
+    }
+
+    if nombre.eq_ignore_ascii_case("HMGET") {
+        return match argumentos.len() {
+            0 => Err(EmberError::WrongArity { command: "HMGET" }),
+            _ => Ok(Command::HMGet {
+                key: argumentos[0].clone(),
+                campos: argumentos[1..].to_vec(),
+            }),
+        };
+    }
+
+    if nombre.eq_ignore_ascii_case("HDEL") {
+        return match argumentos.len() {
+            0 => Err(EmberError::WrongArity { command: "HDEL" }),
+            _ => Ok(Command::HDel {
+                key: argumentos[0].clone(),
+                campos: argumentos[1..].to_vec(),
+            }),
+        };
+    }
+
+    if nombre.eq_ignore_ascii_case("HEXISTS") {
+        return match argumentos.len() {
+            2 => Ok(Command::HExists {
+                key: argumentos[0].clone(),
+                campo: argumentos[1].clone(),
+            }),
+            _ => Err(EmberError::WrongArity { command: "HEXISTS" }),
+        };
+    }
+
+    if nombre.eq_ignore_ascii_case("HLEN") {
+        return match argumentos.len() {
+            1 => Ok(Command::HLen {
+                key: argumentos[0].clone(),
+            }),
+            _ => Err(EmberError::WrongArity { command: "HLEN" }),
+        };
+    }
+
+    if nombre.eq_ignore_ascii_case("HSTRLEN") {
+        return match argumentos.len() {
+            2 => Ok(Command::HStrLen {
+                key: argumentos[0].clone(),
+                campo: argumentos[1].clone(),
+            }),
+            _ => Err(EmberError::WrongArity { command: "HSTRLEN" }),
+        };
+    }
+
+    if nombre.eq_ignore_ascii_case("HKEYS") {
+        return match argumentos.len() {
+            1 => Ok(Command::HKeys {
+                key: argumentos[0].clone(),
+            }),
+            _ => Err(EmberError::WrongArity { command: "HKEYS" }),
+        };
+    }
+
+    if nombre.eq_ignore_ascii_case("HVALS") {
+        return match argumentos.len() {
+            1 => Ok(Command::HVals {
+                key: argumentos[0].clone(),
+            }),
+            _ => Err(EmberError::WrongArity { command: "HVALS" }),
+        };
+    }
+
+    if nombre.eq_ignore_ascii_case("HGETALL") {
+        return match argumentos.len() {
+            1 => Ok(Command::HGetAll {
+                key: argumentos[0].clone(),
+            }),
+            _ => Err(EmberError::WrongArity { command: "HGETALL" }),
+        };
+    }
+
+    if nombre.eq_ignore_ascii_case("HINCRBY") {
+        return match argumentos.len() {
+            3 => Ok(Command::HIncrBy {
+                key: argumentos[0].clone(),
+                campo: argumentos[1].clone(),
+                delta: parse_delta(&argumentos[2])?,
+            }),
+            _ => Err(EmberError::WrongArity { command: "HINCRBY" }),
+        };
+    }
+
+    if nombre.eq_ignore_ascii_case("HSCAN") {
+        return parse_hscan(argumentos);
+    }
+
     Err(EmberError::UnknownCommand {
         command: nombre.to_string(),
     })
+}
+
+/// Parsea `SCAN <cursor> [MATCH <patrón>] [COUNT <n>]`.
+///
+/// `MATCH` y `COUNT` pueden venir en cualquier orden, pero cada uno una sola
+/// vez. Un cursor que no es un entero decimal es un error de Redis
+/// (`invalid cursor`) y un `COUNT` no positivo también (`COUNT must be > 0`)
+/// (RF-09.3, RF-09.11).
+fn parse_scan(argumentos: &[Bytes]) -> Result<Command, EmberError> {
+    let Some(cursor) = argumentos.first() else {
+        return Err(EmberError::WrongArity { command: "SCAN" });
+    };
+    let cursor = parse_cursor(cursor)?;
+
+    let mut patron: Option<Pattern> = None;
+    let mut count: Option<usize> = None;
+    let mut indice = 1;
+    while indice < argumentos.len() {
+        if argumentos[indice].eq_ignore_ascii_case(b"MATCH") {
+            let valor = argumentos.get(indice + 1).ok_or(EmberError::Syntax)?;
+            patron = Some(Pattern::new(valor));
+            indice += 2;
+        } else if argumentos[indice].eq_ignore_ascii_case(b"COUNT") {
+            let valor = argumentos.get(indice + 1).ok_or(EmberError::Syntax)?;
+            count = Some(parse_count_scan(valor)?);
+            indice += 2;
+        } else {
+            return Err(EmberError::Syntax);
+        }
+    }
+
+    Ok(Command::Scan {
+        cursor,
+        pattern: patron,
+        count: count.unwrap_or(DEFAULT_SCAN_COUNT),
+    })
+}
+
+/// Parsea el cursor de `SCAN`, que es un entero decimal.
+fn parse_cursor(valor: &[u8]) -> Result<u64, EmberError> {
+    let texto = std::str::from_utf8(valor).map_err(|_| EmberError::InvalidCursor)?;
+    texto.parse::<u64>().map_err(|_| EmberError::InvalidCursor)
+}
+
+/// Parsea el `COUNT` de `SCAN`.
+///
+/// Un valor no numérico es un error de sintaxis y uno no positivo es el
+/// `COUNT must be > 0` de Redis (RF-09.3).
+fn parse_count_scan(valor: &[u8]) -> Result<usize, EmberError> {
+    let texto = std::str::from_utf8(valor).map_err(|_| EmberError::Syntax)?;
+    let numero = texto.parse::<i64>().map_err(|_| EmberError::Syntax)?;
+    if numero <= 0 {
+        return Err(EmberError::InvalidCount);
+    }
+    Ok(usize::try_from(numero).unwrap_or(usize::MAX))
 }
 
 /// Parsea `SET <clave> <valor> [EX <segundos> | PX <milisegundos>]`.
@@ -387,14 +976,178 @@ fn parse_delta(valor: &[u8]) -> Result<i64, EmberError> {
 /// Un valor no numérico produce el error de Redis (`NotAnInteger`) y un valor
 /// <= 0 produce "invalid expire time" (`InvalidExpireTime`) (RF-02.5, RF-02.6).
 fn parse_set_ttl(valor: &[u8]) -> Result<u64, EmberError> {
+    parse_ttl_positivo(valor, "SET")
+}
+
+/// Parsea un TTL de las opciones de expiracion: un entero >= 1.
+///
+/// El nombre del comando aparece en el mensaje de Redis (`invalid expire time
+/// in 'GETEX' command`).
+fn parse_ttl_positivo(valor: &[u8], comando: &'static str) -> Result<u64, EmberError> {
     let numero = std::str::from_utf8(valor)
         .ok()
         .and_then(|texto| texto.parse::<i64>().ok())
         .ok_or(EmberError::NotAnInteger)?;
     if numero < 1 {
-        return Err(EmberError::InvalidExpireTime { command: "SET" });
+        return Err(EmberError::InvalidExpireTime { command: comando });
     }
-    u64::try_from(numero).map_err(|_| EmberError::InvalidExpireTime { command: "SET" })
+    u64::try_from(numero).map_err(|_| EmberError::InvalidExpireTime { command: comando })
+}
+/// Parsea los pares campo-valor de `HSET` y `HMSET`.
+///
+/// La cantidad de argumentos tiene que ser par y mayor que cero (RF-02.49,
+/// RF-02.56).
+fn parse_pares_hash(
+    argumentos: &[Bytes],
+    comando: &'static str,
+) -> Result<Vec<(Bytes, Bytes)>, EmberError> {
+    if argumentos.is_empty() || argumentos.len() % 2 != 0 {
+        return Err(EmberError::WrongArity { command: comando });
+    }
+    Ok(argumentos
+        .chunks(2)
+        .map(|par| (par[0].clone(), par[1].clone()))
+        .collect())
+}
+
+/// Parsea `HSCAN <clave> <cursor> [MATCH <patrón>] [COUNT <n>]`.
+///
+/// El cursor es un entero decimal opaco (RF-02.58).
+fn parse_hscan(argumentos: &[Bytes]) -> Result<Command, EmberError> {
+    let Some((clave, resto)) = argumentos.split_first() else {
+        return Err(EmberError::WrongArity { command: "HSCAN" });
+    };
+    let Some(cursor) = resto.first() else {
+        return Err(EmberError::WrongArity { command: "HSCAN" });
+    };
+    let cursor = parse_cursor(cursor)?;
+    let mut patron: Option<Pattern> = None;
+    let mut count: Option<usize> = None;
+    let mut indice = 1;
+    while indice < resto.len() {
+        if resto[indice].eq_ignore_ascii_case(b"MATCH") {
+            let valor = resto.get(indice + 1).ok_or(EmberError::Syntax)?;
+            patron = Some(Pattern::new(valor));
+            indice += 2;
+        } else if resto[indice].eq_ignore_ascii_case(b"COUNT") {
+            let valor = resto.get(indice + 1).ok_or(EmberError::Syntax)?;
+            count = Some(parse_count_scan(valor)?);
+            indice += 2;
+        } else {
+            return Err(EmberError::Syntax);
+        }
+    }
+    Ok(Command::HScan {
+        key: clave.clone(),
+        cursor,
+        pattern: patron,
+        count: count.unwrap_or(DEFAULT_SCAN_COUNT),
+    })
+}
+
+/// Aplana los pares campo-valor en un vector alternado.
+///
+/// `HGETALL` y `HSCAN` devuelven un array plano, como en Redis (RF-02.54).
+fn plano(pares: Vec<(Bytes, Bytes)>) -> Vec<Bytes> {
+    let mut salida = Vec::with_capacity(pares.len() * 2);
+    for (campo, valor) in pares {
+        salida.push(campo);
+        salida.push(valor);
+    }
+    salida
+}
+
+/// Parsea un indice de `GETRANGE`, `SETRANGE` o de un TTL absoluto.
+///
+/// Un valor no numerico es el error de Redis (`NotAnInteger`).
+fn parse_indice(valor: &[u8]) -> Result<i64, EmberError> {
+    std::str::from_utf8(valor)
+        .ok()
+        .and_then(|texto| texto.parse::<i64>().ok())
+        .ok_or(EmberError::NotAnInteger)
+}
+
+/// Parsea el offset de `SETRANGE`.
+///
+/// Un offset negativo es el error de Redis (`offset is out of range`) y uno no
+/// numerico es `NotAnInteger` (RF-02.37).
+fn parse_offset(valor: &[u8]) -> Result<u64, EmberError> {
+    let offset = parse_indice(valor)?;
+    if offset < 0 {
+        return Err(EmberError::OffsetOutOfRange);
+    }
+    Ok(u64::try_from(offset).unwrap_or(u64::MAX))
+}
+
+/// Parsea `GETEX <clave> [EX <segundos> | PX <milisegundos> | PERSIST]`.
+///
+/// `EX` y `PX` juntos, una opcion desconocida o una opcion sin valor son
+/// errores de sintaxis; un plazo <= 0 es el "invalid expire time" de Redis
+/// (RF-02.40).
+fn parse_getex(argumentos: &[Bytes]) -> Result<Command, EmberError> {
+    let Some((key, resto)) = argumentos.split_first() else {
+        return Err(EmberError::WrongArity { command: "GETEX" });
+    };
+    let mut ttl: Option<Duration> = None;
+    let mut persist = false;
+    let mut indice = 0;
+    while indice < resto.len() {
+        let opcion = std::str::from_utf8(&resto[indice]).map_err(|_| EmberError::Syntax)?;
+        if opcion.eq_ignore_ascii_case("PERSIST") {
+            if persist {
+                return Err(EmberError::Syntax);
+            }
+            persist = true;
+            indice += 1;
+            continue;
+        }
+        if opcion.eq_ignore_ascii_case("EX") || opcion.eq_ignore_ascii_case("PX") {
+            // EX y PX juntos: error de sintaxis.
+            if ttl.is_some() {
+                return Err(EmberError::Syntax);
+            }
+            let valor = resto.get(indice + 1).ok_or(EmberError::Syntax)?;
+            let cantidad = parse_ttl_positivo(valor, "GETEX")?;
+            ttl = Some(if opcion.eq_ignore_ascii_case("EX") {
+                Duration::from_secs(cantidad)
+            } else {
+                Duration::from_millis(cantidad)
+            });
+            indice += 2;
+            continue;
+        }
+        return Err(EmberError::Syntax);
+    }
+    Ok(Command::GetEx {
+        key: key.clone(),
+        ttl,
+        persist,
+    })
+}
+
+/// Parsea `COPY <origen> <destino> [REPLACE]`.
+///
+/// Una opcion que no sea `REPLACE` es un error de sintaxis (RF-02.41).
+fn parse_copy(argumentos: &[Bytes]) -> Result<Command, EmberError> {
+    match argumentos.len() {
+        2 => Ok(Command::Copy {
+            source: argumentos[0].clone(),
+            destination: argumentos[1].clone(),
+            replace: false,
+        }),
+        3 => {
+            let opcion = std::str::from_utf8(&argumentos[2]).map_err(|_| EmberError::Syntax)?;
+            if !opcion.eq_ignore_ascii_case("REPLACE") {
+                return Err(EmberError::Syntax);
+            }
+            Ok(Command::Copy {
+                source: argumentos[0].clone(),
+                destination: argumentos[1].clone(),
+                replace: true,
+            })
+        }
+        _ => Err(EmberError::WrongArity { command: "COPY" }),
+    }
 }
 
 /// Parsea los segundos de `EXPIRE <clave> <segundos>`.
@@ -418,9 +1171,11 @@ pub fn execute_command(cmd: &Command, store: &EmberStore) -> Result<Bytes, Ember
         Command::Ping {
             message: Some(mensaje),
         } => encode_bulk(mensaje),
-        Command::Get { key } => match store.get(key) {
-            Some(valor) => encode_bulk(&valor),
-            None => encode_bulk_nil(),
+        Command::Get { key } => match store.leer(key) {
+            Lectura::Ausente => encode_bulk_nil(),
+            Lectura::Texto(valor) => encode_bulk(&valor),
+            // La clave es de otro tipo: Redis responde WRONGTYPE (RF-02.63).
+            Lectura::Hash => return Err(EmberError::WrongType),
         },
         Command::Set {
             key,
@@ -431,7 +1186,7 @@ pub fn execute_command(cmd: &Command, store: &EmberStore) -> Result<Bytes, Ember
             // Todas las opciones pasan por set_with: es el unico camino que
             // conoce KEEPTTL (conserva el vencimiento previo) y las
             // condiciones NX/XX (que dejan la clave intacta si no se cumplen).
-            let escrito = store.set_with(key.clone(), value.clone(), *ttl, *options);
+            let escrito = store.set_with(key.clone(), value.clone(), *ttl, *options)?;
             if options.nx || options.xx {
                 // Con NX o XX, Redis responde OK si se escribio y bulk nil si la
                 // condicion no se cumple.
@@ -477,10 +1232,114 @@ pub fn execute_command(cmd: &Command, store: &EmberStore) -> Result<Bytes, Ember
         }
         Command::IncrBy { key, delta } => encode_integer(store.incr_by(key, *delta)?),
         Command::DecrBy { key, delta } => encode_integer(store.decr_by(key, *delta)?),
-        Command::MGet { keys } => encode_bulk_array(&store.get_many(keys)),
+        Command::MGet { keys } => encode_bulk_array(&store.get_many(keys)?),
         Command::MSet { pares } => {
-            store.set_many(pares);
+            store.set_many(pares)?;
             encode_simple_string("OK")
+        }
+        Command::Scan {
+            cursor,
+            pattern,
+            count,
+        } => {
+            let (claves, siguiente) = store.scan(*cursor, *count, pattern.as_ref());
+            let cursor_texto = siguiente.to_string();
+            encode_array(&[
+                encode_bulk(cursor_texto.as_bytes()),
+                encode_bulk_strings(&claves),
+            ])
+        }
+        Command::Keys { pattern } => encode_bulk_strings(&store.keys(Some(pattern))),
+        Command::RandomKey => match store.random_key() {
+            Some(clave) => encode_bulk(&clave),
+            None => encode_bulk_nil(),
+        },
+        Command::Append { key, value } => encode_integer(cantidad(store.append(key, value)?)),
+        Command::StrLen { key } => encode_integer(cantidad(store.str_len(key)?)),
+        Command::GetRange { key, start, end } => encode_bulk(&store.get_range(key, *start, *end)?),
+        Command::SetRange { key, offset, value } => {
+            encode_integer(cantidad(store.set_range(key, *offset, value)?))
+        }
+        Command::GetSet { key, value } => match store.get_set(key, value.clone())? {
+            Some(valor) => encode_bulk(&valor),
+            None => encode_bulk_nil(),
+        },
+        Command::GetDel { key } => match store.get_del(key)? {
+            Some(valor) => encode_bulk(&valor),
+            None => encode_bulk_nil(),
+        },
+        Command::GetEx { key, ttl, persist } => match store.get_ex(key, *ttl, *persist)? {
+            Some(valor) => encode_bulk(&valor),
+            None => encode_bulk_nil(),
+        },
+        Command::Copy {
+            source,
+            destination,
+            replace,
+        } => encode_integer(i64::from(store.copy(source, destination, *replace)?)),
+        Command::Rename {
+            source,
+            destination,
+        } => {
+            store.rename(source, destination)?;
+            encode_simple_string("OK")
+        }
+        Command::RenameNx {
+            source,
+            destination,
+        } => encode_integer(i64::from(store.rename_nx(source, destination)?)),
+        Command::ExpireAt { key, unix_seconds } => encode_integer(i64::from(
+            store.expire_at_unix_ms(key, unix_seconds.saturating_mul(1000)),
+        )),
+        Command::PExpireAt { key, unix_millis } => {
+            encode_integer(i64::from(store.expire_at_unix_ms(key, *unix_millis)))
+        }
+        Command::PExpire { key, ttl } => encode_integer(i64::from(store.pexpire(key, *ttl))),
+        Command::ExpireTime { key } => match store.expire_time(key) {
+            TtlAbsoluto::Missing => encode_integer(-2),
+            TtlAbsoluto::NoExpiry => encode_integer(-1),
+            TtlAbsoluto::ExpiresAtUnixMs(millis) => encode_integer(segundos_unix(millis)),
+        },
+        Command::PExpireTime { key } => match store.expire_time(key) {
+            TtlAbsoluto::Missing => encode_integer(-2),
+            TtlAbsoluto::NoExpiry => encode_integer(-1),
+            TtlAbsoluto::ExpiresAtUnixMs(millis) => encode_integer(millis),
+        },
+        Command::HSet { key, pares } => encode_integer(cantidad(store.hset(key, pares)?)),
+        Command::HSetNx { key, campo, valor } => {
+            encode_integer(i64::from(store.hsetnx(key, campo, valor.clone())?))
+        }
+        Command::HGet { key, campo } => match store.hget(key, campo)? {
+            Some(valor) => encode_bulk(&valor),
+            None => encode_bulk_nil(),
+        },
+        Command::HMGet { key, campos } => encode_bulk_array(&store.hmget(key, campos)?),
+        Command::HDel { key, campos } => encode_integer(cantidad(store.hdel(key, campos)?)),
+        Command::HExists { key, campo } => encode_integer(i64::from(store.hexists(key, campo)?)),
+        Command::HLen { key } => encode_integer(cantidad(store.hlen(key)?)),
+        Command::HStrLen { key, campo } => encode_integer(cantidad(store.hstrlen(key, campo)?)),
+        Command::HKeys { key } => encode_bulk_strings(&store.hkeys(key)?),
+        Command::HVals { key } => encode_bulk_strings(&store.hvals(key)?),
+        Command::HGetAll { key } => encode_bulk_strings(&plano(store.hgetall(key)?)),
+        Command::HMSet { key, pares } => {
+            store.hset(key, pares)?;
+            encode_simple_string("OK")
+        }
+        Command::HIncrBy { key, campo, delta } => {
+            encode_integer(store.hincrby(key, campo, *delta)?)
+        }
+        Command::HScan {
+            key,
+            cursor,
+            pattern,
+            count,
+        } => {
+            let (campos, siguiente) = store.hscan(key, *cursor, *count, pattern.as_ref())?;
+            let cursor_texto = siguiente.to_string();
+            encode_array(&[
+                encode_bulk(cursor_texto.as_bytes()),
+                encode_bulk_strings(&plano(campos)),
+            ])
         }
     };
     Ok(respuesta)
@@ -492,7 +1351,11 @@ pub fn execute_command(cmd: &Command, store: &EmberStore) -> Result<Bytes, Ember
 /// del formato. Vive en `commands.rs` y no en `error.rs` porque `error.rs` no
 /// puede depender de `protocol.rs` (regla de dependencia, design.md §2).
 pub fn encode_error_frame(err: &EmberError) -> Bytes {
-    encode_error(&err.to_string())
+    match err {
+        // Redis manda el tipo equivocado con su propio codigo (RNF-04.6).
+        EmberError::WrongType => encode_error_con_codigo("WRONGTYPE", &err.to_string()),
+        other => encode_error(&other.to_string()),
+    }
 }
 
 /// Convierte una cantidad de claves en el entero de la respuesta.
@@ -510,9 +1373,17 @@ fn milisegundos(restante: Duration) -> i64 {
     i64::try_from(restante.as_millis()).unwrap_or(i64::MAX)
 }
 
+/// Convierte milisegundos Unix a segundos, redondeando como Redis.
+///
+/// Redis redondea al segundo mas cercano: `(expire + 500) / 1000`.
+fn segundos_unix(millis: i64) -> i64 {
+    millis.saturating_add(500) / 1000
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::Clock;
     use crate::support::ManualClock;
     use std::sync::Arc;
 
@@ -1280,5 +2151,684 @@ mod tests {
             parse_command(&args(&["MGET"])),
             Err(EmberError::WrongArity { command: "MGET" })
         ));
+    }
+
+    // ------------------------------------------------- iteración del keyspace
+
+    #[test]
+    fn parsea_scan_con_cursor_y_opciones() {
+        let parsed = parse_command(&args(&["SCAN", "0", "MATCH", "a:*", "COUNT", "5"]));
+        assert!(matches!(
+            parsed,
+            Ok(Command::Scan {
+                cursor: 0,
+                count: 5,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn scan_sin_opciones_usa_el_count_por_defecto() {
+        let parsed = parse_command(&args(&["SCAN", "0"]));
+        assert!(matches!(
+            parsed,
+            Ok(Command::Scan {
+                cursor: 0,
+                count: 10,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn scan_acepta_las_opciones_en_cualquier_orden() {
+        let parsed = parse_command(&args(&["scan", "42", "count", "3", "match", "x*"]));
+        assert!(matches!(
+            parsed,
+            Ok(Command::Scan {
+                cursor: 42,
+                count: 3,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn scan_sin_cursor_produce_error_de_arity() {
+        assert!(matches!(
+            parse_command(&args(&["SCAN"])),
+            Err(EmberError::WrongArity { command: "SCAN" })
+        ));
+    }
+
+    #[test]
+    fn scan_con_un_cursor_invalido_produce_el_error_de_redis() {
+        assert!(matches!(
+            parse_command(&args(&["SCAN", "abc"])),
+            Err(EmberError::InvalidCursor)
+        ));
+    }
+
+    #[test]
+    fn scan_con_count_no_positivo_produce_el_error_de_redis() {
+        assert!(matches!(
+            parse_command(&args(&["SCAN", "0", "COUNT", "0"])),
+            Err(EmberError::InvalidCount)
+        ));
+        assert!(matches!(
+            parse_command(&args(&["SCAN", "0", "COUNT", "-3"])),
+            Err(EmberError::InvalidCount)
+        ));
+    }
+
+    #[test]
+    fn scan_con_count_no_numerico_produce_error_de_sintaxis() {
+        assert!(matches!(
+            parse_command(&args(&["SCAN", "0", "COUNT", "x"])),
+            Err(EmberError::Syntax)
+        ));
+    }
+
+    #[test]
+    fn scan_con_una_opcion_desconocida_produce_error_de_sintaxis() {
+        assert!(matches!(
+            parse_command(&args(&["SCAN", "0", "LIMIT", "3"])),
+            Err(EmberError::Syntax)
+        ));
+    }
+
+    #[test]
+    fn scan_con_una_opcion_sin_valor_produce_error_de_sintaxis() {
+        assert!(matches!(
+            parse_command(&args(&["SCAN", "0", "MATCH"])),
+            Err(EmberError::Syntax)
+        ));
+    }
+
+    #[test]
+    fn keys_exige_un_patron() {
+        assert!(matches!(
+            parse_command(&args(&["KEYS"])),
+            Err(EmberError::WrongArity { command: "KEYS" })
+        ));
+    }
+
+    #[test]
+    fn randomkey_no_acepta_argumentos() {
+        assert!(matches!(
+            parse_command(&args(&["RANDOMKEY", "x"])),
+            Err(EmberError::WrongArity {
+                command: "RANDOMKEY"
+            })
+        ));
+    }
+
+    #[test]
+    fn scan_responde_el_cursor_y_el_lote_de_claves() {
+        let store = EmberStore::with_clock(1, Arc::new(ManualClock::new()));
+        store.set(Bytes::from_static(b"a"), Bytes::from_static(b"v"), None);
+        store.set(Bytes::from_static(b"b"), Bytes::from_static(b"v"), None);
+        assert_eq!(
+            frame(&["SCAN", "0"], &store),
+            esperado("*2~$1~0~*2~$1~a~$1~b~")
+        );
+    }
+
+    #[test]
+    fn keys_responde_un_array_de_claves() {
+        let store = EmberStore::with_clock(1, Arc::new(ManualClock::new()));
+        store.set(Bytes::from_static(b"a:1"), Bytes::from_static(b"v"), None);
+        store.set(Bytes::from_static(b"a:2"), Bytes::from_static(b"v"), None);
+        store.set(Bytes::from_static(b"b:1"), Bytes::from_static(b"v"), None);
+        assert_eq!(
+            frame(&["KEYS", "a:*"], &store),
+            esperado("*2~$3~a:1~$3~a:2~")
+        );
+    }
+
+    #[test]
+    fn randomkey_responde_un_bulk_nil_si_el_keyspace_esta_vacio() {
+        let (_clock, store) = store();
+        assert_eq!(frame(&["RANDOMKEY"], &store), esperado("$-1~"));
+    }
+
+    #[test]
+    fn randomkey_responde_un_bulk_con_la_clave() {
+        let store = EmberStore::with_clock(1, Arc::new(ManualClock::new()));
+        store.set(Bytes::from_static(b"k"), Bytes::from_static(b"v"), None);
+        assert_eq!(frame(&["RANDOMKEY"], &store), esperado("$1~k~"));
+    }
+
+    #[test]
+    fn el_cursor_invalido_se_responde_con_el_error_de_redis() {
+        let (_clock, store) = store();
+        assert_eq!(
+            frame(&["SCAN", "abc"], &store),
+            esperado("-ERR invalid cursor~")
+        );
+    }
+
+    // ------------------------------------------- H17: strings avanzados
+
+    #[test]
+    fn append_devuelve_la_longitud_nueva() {
+        let (_clock, store) = store();
+        assert_eq!(frame(&["APPEND", "k", "hola"], &store), esperado(":4~"));
+        assert_eq!(frame(&["APPEND", "k", " mundo"], &store), esperado(":10~"));
+        assert_eq!(frame(&["GET", "k"], &store), esperado("$10~hola mundo~"));
+    }
+
+    #[test]
+    fn append_preserva_el_ttl() {
+        let (_clock, store) = store();
+        frame(&["SET", "k", "v", "EX", "60"], &store);
+        assert_eq!(frame(&["APPEND", "k", "w"], &store), esperado(":2~"));
+        assert_eq!(frame(&["TTL", "k"], &store), esperado(":60~"));
+    }
+
+    #[test]
+    fn strlen_devuelve_la_longitud() {
+        let (_clock, store) = store();
+        assert_eq!(frame(&["STRLEN", "k"], &store), esperado(":0~"));
+        frame(&["SET", "k", "hola"], &store);
+        assert_eq!(frame(&["STRLEN", "k"], &store), esperado(":4~"));
+    }
+
+    #[test]
+    fn getrange_recorta_y_soporta_indices_negativos() {
+        let (_clock, store) = store();
+        frame(&["SET", "k", "Hello World"], &store);
+        assert_eq!(
+            frame(&["GETRANGE", "k", "0", "4"], &store),
+            esperado("$5~Hello~")
+        );
+        assert_eq!(
+            frame(&["GETRANGE", "k", "-5", "-1"], &store),
+            esperado("$5~World~")
+        );
+        assert_eq!(
+            frame(&["GETRANGE", "k", "0", "100"], &store),
+            esperado("$11~Hello World~")
+        );
+        assert_eq!(
+            frame(&["GETRANGE", "k", "9", "2"], &store),
+            esperado("$0~~")
+        );
+    }
+
+    #[test]
+    fn getrange_sobre_una_clave_inexistente_es_vacio() {
+        let (_clock, store) = store();
+        assert_eq!(
+            frame(&["GETRANGE", "k", "0", "-1"], &store),
+            esperado("$0~~")
+        );
+    }
+
+    #[test]
+    fn getrange_con_un_indice_no_numerico_es_el_error_de_redis() {
+        let (_clock, store) = store();
+        frame(&["SET", "k", "v"], &store);
+        assert_eq!(
+            frame(&["GETRANGE", "k", "abc", "1"], &store),
+            esperado("-ERR value is not an integer or out of range~")
+        );
+    }
+
+    #[test]
+    fn setrange_devuelve_la_longitud_resultante() {
+        let (_clock, store) = store();
+        assert_eq!(
+            frame(&["SETRANGE", "k", "5", "AB"], &store),
+            esperado(":7~")
+        );
+        assert_eq!(frame(&["STRLEN", "k"], &store), esperado(":7~"));
+    }
+
+    #[test]
+    fn setrange_con_un_offset_negativo_es_el_error_de_redis() {
+        let (_clock, store) = store();
+        assert_eq!(
+            frame(&["SETRANGE", "k", "-1", "AB"], &store),
+            esperado("-ERR offset is out of range~")
+        );
+    }
+
+    #[test]
+    fn setrange_con_un_offset_no_numerico_es_el_error_de_redis() {
+        let (_clock, store) = store();
+        assert_eq!(
+            frame(&["SETRANGE", "k", "abc", "AB"], &store),
+            esperado("-ERR value is not an integer or out of range~")
+        );
+    }
+
+    #[test]
+    fn getset_devuelve_el_valor_anterior() {
+        let (_clock, store) = store();
+        assert_eq!(frame(&["GETSET", "k", "nuevo"], &store), esperado("$-1~"));
+        assert_eq!(frame(&["GET", "k"], &store), esperado("$5~nuevo~"));
+    }
+
+    #[test]
+    fn getdel_devuelve_el_valor_y_borra_la_clave() {
+        let (_clock, store) = store();
+        frame(&["SET", "k", "v"], &store);
+        assert_eq!(frame(&["GETDEL", "k"], &store), esperado("$1~v~"));
+        assert_eq!(frame(&["EXISTS", "k"], &store), esperado(":0~"));
+    }
+
+    #[test]
+    fn getex_fija_el_ttl_y_persist_lo_quita() {
+        let (_clock, store) = store();
+        frame(&["SET", "k", "v"], &store);
+        assert_eq!(
+            frame(&["GETEX", "k", "EX", "60"], &store),
+            esperado("$1~v~")
+        );
+        assert_eq!(frame(&["TTL", "k"], &store), esperado(":60~"));
+        assert_eq!(frame(&["GETEX", "k", "PERSIST"], &store), esperado("$1~v~"));
+        assert_eq!(frame(&["TTL", "k"], &store), esperado(":-1~"));
+    }
+
+    #[test]
+    fn getex_sobre_una_clave_inexistente_devuelve_bulk_nil() {
+        let (_clock, store) = store();
+        assert_eq!(frame(&["GETEX", "k", "EX", "60"], &store), esperado("$-1~"));
+        assert_eq!(frame(&["EXISTS", "k"], &store), esperado(":0~"));
+    }
+
+    #[test]
+    fn getex_con_ex_y_px_juntos_es_un_error_de_sintaxis() {
+        let (_clock, store) = store();
+        assert_eq!(
+            frame(&["GETEX", "k", "EX", "10", "PX", "1000"], &store),
+            esperado("-ERR syntax error~")
+        );
+    }
+
+    #[test]
+    fn getex_con_un_plazo_invalido_es_el_error_de_redis() {
+        let (_clock, store) = store();
+        assert_eq!(
+            frame(&["GETEX", "k", "EX", "0"], &store),
+            esperado("-ERR invalid expire time in 'GETEX' command~")
+        );
+    }
+
+    #[test]
+    fn getex_con_una_opcion_desconocida_es_un_error_de_sintaxis() {
+        let (_clock, store) = store();
+        assert_eq!(
+            frame(&["GETEX", "k", "XX", "10"], &store),
+            esperado("-ERR syntax error~")
+        );
+    }
+
+    #[test]
+    fn copy_copia_el_valor_y_el_ttl() {
+        let (_clock, store) = store();
+        frame(&["SET", "o", "v", "EX", "60"], &store);
+        assert_eq!(frame(&["COPY", "o", "d"], &store), esperado(":1~"));
+        assert_eq!(frame(&["GET", "d"], &store), esperado("$1~v~"));
+        assert_eq!(frame(&["TTL", "d"], &store), esperado(":60~"));
+    }
+
+    #[test]
+    fn copy_sin_replace_no_sobrecribe_el_destino() {
+        let (_clock, store) = store();
+        frame(&["SET", "o", "v"], &store);
+        frame(&["SET", "d", "w"], &store);
+        assert_eq!(frame(&["COPY", "o", "d"], &store), esperado(":0~"));
+        assert_eq!(frame(&["GET", "d"], &store), esperado("$1~w~"));
+        assert_eq!(
+            frame(&["COPY", "o", "d", "REPLACE"], &store),
+            esperado(":1~")
+        );
+        assert_eq!(frame(&["GET", "d"], &store), esperado("$1~v~"));
+    }
+
+    #[test]
+    fn copy_de_una_clave_inexistente_es_el_error_de_redis() {
+        let (_clock, store) = store();
+        assert_eq!(
+            frame(&["COPY", "nope", "d"], &store),
+            esperado("-ERR no such key~")
+        );
+    }
+
+    #[test]
+    fn copy_a_si_mismo_es_el_error_de_redis() {
+        let (_clock, store) = store();
+        frame(&["SET", "k", "v"], &store);
+        assert_eq!(
+            frame(&["COPY", "k", "k"], &store),
+            esperado("-ERR source and destination objects are the same~")
+        );
+    }
+
+    #[test]
+    fn rename_traslada_el_valor_y_el_ttl() {
+        let (_clock, store) = store();
+        frame(&["SET", "o", "v", "EX", "60"], &store);
+        assert_eq!(frame(&["RENAME", "o", "d"], &store), esperado("+OK~"));
+        assert_eq!(frame(&["EXISTS", "o"], &store), esperado(":0~"));
+        assert_eq!(frame(&["GET", "d"], &store), esperado("$1~v~"));
+        assert_eq!(frame(&["TTL", "d"], &store), esperado(":60~"));
+    }
+
+    #[test]
+    fn rename_de_una_clave_inexistente_es_el_error_de_redis() {
+        let (_clock, store) = store();
+        assert_eq!(
+            frame(&["RENAME", "nope", "d"], &store),
+            esperado("-ERR no such key~")
+        );
+    }
+
+    #[test]
+    fn rename_nx_devuelve_cero_si_el_destino_existe() {
+        let (_clock, store) = store();
+        frame(&["SET", "o", "v"], &store);
+        frame(&["SET", "d", "w"], &store);
+        assert_eq!(frame(&["RENAMENX", "o", "d"], &store), esperado(":0~"));
+        assert_eq!(frame(&["EXISTS", "o"], &store), esperado(":1~"));
+    }
+
+    // --------------------------------------------- H17: TTL absoluto
+
+    #[test]
+    fn expireat_fija_el_ttl_absoluto() {
+        let (clock, store) = store();
+        frame(&["SET", "k", "v"], &store);
+        let unix = clock.unix_now_ms() / 1000 + 60;
+        let marca = unix.to_string();
+        assert_eq!(
+            frame(&["EXPIREAT", "k", marca.as_str()], &store),
+            esperado(":1~")
+        );
+        let expiracion = format!(":{unix}~");
+        assert_eq!(frame(&["EXPIRETIME", "k"], &store), esperado(&expiracion));
+    }
+
+    #[test]
+    fn pexpireat_fija_el_ttl_absoluto_en_milisegundos() {
+        let (clock, store) = store();
+        frame(&["SET", "k", "v"], &store);
+        let unix = clock.unix_now_ms() + 60_000;
+        let marca = unix.to_string();
+        assert_eq!(
+            frame(&["PEXPIREAT", "k", marca.as_str()], &store),
+            esperado(":1~")
+        );
+        let expiracion = format!(":{unix}~");
+        assert_eq!(frame(&["PEXPIRETIME", "k"], &store), esperado(&expiracion));
+    }
+
+    #[test]
+    fn expiretime_devuelve_los_sentinelas_de_redis() {
+        let (_clock, store) = store();
+        frame(&["SET", "k", "v"], &store);
+        assert_eq!(frame(&["EXPIRETIME", "k"], &store), esperado(":-1~"));
+        assert_eq!(frame(&["PEXPIRETIME", "k"], &store), esperado(":-1~"));
+        assert_eq!(frame(&["EXPIRETIME", "nope"], &store), esperado(":-2~"));
+        assert_eq!(frame(&["PEXPIRETIME", "nope"], &store), esperado(":-2~"));
+    }
+
+    #[test]
+    fn expireat_en_el_pasado_borra_la_clave() {
+        let (clock, store) = store();
+        frame(&["SET", "k", "v"], &store);
+        let unix = (clock.unix_now_ms() / 1000 - 60).to_string();
+        assert_eq!(
+            frame(&["EXPIREAT", "k", unix.as_str()], &store),
+            esperado(":1~")
+        );
+        assert_eq!(frame(&["EXISTS", "k"], &store), esperado(":0~"));
+    }
+
+    #[test]
+    fn pexpire_borra_la_clave_con_un_plazo_de_cero() {
+        let (_clock, store) = store();
+        frame(&["SET", "k", "v"], &store);
+        assert_eq!(frame(&["PEXPIRE", "k", "0"], &store), esperado(":1~"));
+        assert_eq!(frame(&["EXISTS", "k"], &store), esperado(":0~"));
+    }
+
+    #[test]
+    fn pexpire_fija_el_ttl_en_milisegundos() {
+        let (_clock, store) = store();
+        frame(&["SET", "k", "v"], &store);
+        assert_eq!(frame(&["PEXPIRE", "k", "60000"], &store), esperado(":1~"));
+        assert_eq!(frame(&["TTL", "k"], &store), esperado(":60~"));
+    }
+
+    #[test]
+    fn los_comandos_nuevos_rechazan_la_aridad_incorrecta() {
+        let (_clock, store) = store();
+        for linea in [
+            vec!["APPEND", "k"],
+            vec!["STRLEN"],
+            vec!["GETRANGE", "k", "0"],
+            vec!["SETRANGE", "k", "0"],
+            vec!["GETSET", "k"],
+            vec!["GETDEL"],
+            vec!["GETEX"],
+            vec!["COPY", "k"],
+            vec!["RENAME", "k"],
+            vec!["RENAMENX", "k"],
+            vec!["EXPIREAT", "k"],
+            vec!["PEXPIREAT", "k"],
+            vec!["PEXPIRE", "k"],
+            vec!["EXPIRETIME"],
+            vec!["PEXPIRETIME"],
+        ] {
+            let respuesta = frame(&linea, &store);
+            assert!(
+                respuesta.starts_with(b"-ERR wrong number of arguments"),
+                "aridad aceptada de {linea:?}: {respuesta:?}"
+            );
+        }
+    }
+    // ------------------------------------------------------- H18: los hashes
+
+    #[test]
+    fn hset_devuelve_la_cantidad_de_campos_nuevos() {
+        let (_clock, store) = store();
+        assert_eq!(
+            frame(&["HSET", "h", "f1", "v1", "f2", "v2"], &store),
+            esperado(":2~")
+        );
+        // Sobrescribir un campo que ya existe no cuenta como campo nuevo.
+        assert_eq!(frame(&["HSET", "h", "f1", "otro"], &store), esperado(":0~"));
+    }
+
+    #[test]
+    fn hmset_devuelve_ok() {
+        let (_clock, store) = store();
+        assert_eq!(
+            frame(&["HMSET", "h", "f1", "v1", "f2", "v2"], &store),
+            esperado("+OK~")
+        );
+        assert_eq!(frame(&["HLEN", "h"], &store), esperado(":2~"));
+    }
+
+    #[test]
+    fn hget_lee_un_campo_y_devuelve_nil_si_no_existe() {
+        let (_clock, store) = store();
+        frame(&["HSET", "h", "f1", "v1"], &store);
+        assert_eq!(frame(&["HGET", "h", "f1"], &store), esperado("$2~v1~"));
+        assert_eq!(frame(&["HGET", "h", "no"], &store), esperado("$-1~"));
+        assert_eq!(
+            frame(&["HGET", "no-existe", "f1"], &store),
+            esperado("$-1~")
+        );
+    }
+
+    #[test]
+    fn hmget_devuelve_los_campos_en_el_order_pedido() {
+        let (_clock, store) = store();
+        frame(&["HSET", "h", "f1", "v1"], &store);
+        assert_eq!(
+            frame(&["HMGET", "h", "f1", "no"], &store),
+            esperado("*2~$2~v1~$-1~")
+        );
+    }
+
+    #[test]
+    fn hdel_borra_campos_y_la_clave_se_van_sin_campos() {
+        let (_clock, store) = store();
+        frame(&["HSET", "h", "f1", "v1", "f2", "v2"], &store);
+        assert_eq!(frame(&["HDEL", "h", "f1"], &store), esperado(":1~"));
+        assert_eq!(frame(&["EXISTS", "h"], &store), esperado(":1~"));
+        assert_eq!(frame(&["HDEL", "h", "f2"], &store), esperado(":1~"));
+        // La clave se fue del keyspace con su ultimo campo.
+        assert_eq!(frame(&["EXISTS", "h"], &store), esperado(":0~"));
+    }
+
+    #[test]
+    fn hexists_hlen_y_hstrlen() {
+        let (_clock, store) = store();
+        frame(&["HSET", "h", "f1", "hola"], &store);
+        assert_eq!(frame(&["HEXISTS", "h", "f1"], &store), esperado(":1~"));
+        assert_eq!(frame(&["HEXISTS", "h", "no"], &store), esperado(":0~"));
+        assert_eq!(frame(&["HLEN", "h"], &store), esperado(":1~"));
+        assert_eq!(frame(&["HSTRLEN", "h", "f1"], &store), esperado(":4~"));
+    }
+
+    #[test]
+    fn hkeys_hvals_y_hgetall_devuelven_los_campos_ordenados() {
+        let (_clock, store) = store();
+        frame(&["HSET", "h", "b", "2", "a", "1"], &store);
+        assert_eq!(frame(&["HKEYS", "h"], &store), esperado("*2~$1~a~$1~b~"));
+        assert_eq!(frame(&["HVALS", "h"], &store), esperado("*2~$1~1~$1~2~"));
+        assert_eq!(
+            frame(&["HGETALL", "h"], &store),
+            esperado("*4~$1~a~$1~1~$1~b~$1~2~")
+        );
+    }
+
+    #[test]
+    fn hincrby_incrementa_un_campo() {
+        let (_clock, store) = store();
+        assert_eq!(frame(&["HINCRBY", "h", "n", "5"], &store), esperado(":5~"));
+        assert_eq!(frame(&["HINCRBY", "h", "n", "-2"], &store), esperado(":3~"));
+    }
+
+    #[test]
+    fn hincrby_rechaza_un_delta_no_numerico() {
+        let (_clock, store) = store();
+        let respuesta = frame(&["HINCRBY", "h", "n", "hola"], &store);
+        assert!(
+            respuesta.starts_with(b"-ERR value is not an integer"),
+            "respuesta inesperada: {respuesta:?}"
+        );
+    }
+
+    #[test]
+    fn hscan_devuelve_el_cursor_y_los_campos() {
+        let (_clock, store) = store();
+        frame(&["HSET", "h", "a", "1", "b", "2"], &store);
+        assert_eq!(
+            frame(&["HSCAN", "h", "0"], &store),
+            esperado("*2~$1~0~*4~$1~a~$1~1~$1~b~$1~2~")
+        );
+    }
+
+    #[test]
+    fn hscan_filtra_los_campos_con_match() {
+        let (_clock, store) = store();
+        frame(&["HSET", "h", "a:1", "1", "b:1", "2"], &store);
+        assert_eq!(
+            frame(&["HSCAN", "h", "0", "MATCH", "a:*"], &store),
+            esperado("*2~$1~0~*2~$3~a:1~$1~1~")
+        );
+    }
+
+    #[test]
+    fn hsetnx_solo_crea_el_campo_si_no_existe() {
+        let (_clock, store) = store();
+        assert_eq!(frame(&["HSETNX", "h", "f", "v1"], &store), esperado(":1~"));
+        assert_eq!(frame(&["HSETNX", "h", "f", "v2"], &store), esperado(":0~"));
+        assert_eq!(frame(&["HGET", "h", "f"], &store), esperado("$2~v1~"));
+    }
+
+    #[test]
+    fn type_de_un_hash_devuelve_hash() {
+        let (_clock, store) = store();
+        frame(&["HSET", "h", "f1", "v1"], &store);
+        assert_eq!(frame(&["TYPE", "h"], &store), esperado("+hash~"));
+    }
+
+    #[test]
+    fn get_sobre_un_hash_devuelve_wrongtype() {
+        let (_clock, store) = store();
+        frame(&["HSET", "h", "f1", "v1"], &store);
+        assert_eq!(
+            frame(&["GET", "h"], &store),
+            esperado("-WRONGTYPE Operation against a key holding the wrong kind of value~")
+        );
+    }
+
+    #[test]
+    fn los_comandos_de_string_sobre_un_hash_dan_wrongtype() {
+        let (_clock, store) = store();
+        frame(&["HSET", "h", "f1", "v1"], &store);
+        for linea in [
+            vec!["GET", "h"],
+            vec!["APPEND", "h", "x"],
+            vec!["STRLEN", "h"],
+            vec!["GETRANGE", "h", "0", "1"],
+            vec!["SET", "h", "x"],
+            vec!["GETSET", "h", "x"],
+            vec!["GETDEL", "h"],
+            vec!["INCR", "h"],
+        ] {
+            let respuesta = frame(&linea, &store);
+            assert!(
+                respuesta.starts_with(b"-WRONGTYPE "),
+                "respuesta sin WRONGTYPE de {linea:?}: {respuesta:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn los_comandos_hash_rechazan_la_aridad_incorrecta() {
+        let (_clock, store) = store();
+        for linea in [
+            vec!["HSET"],
+            vec!["HSET", "h"],
+            vec!["HSET", "h", "f"],
+            vec!["HMSET", "h", "f"],
+            vec!["HSETNX", "h", "f"],
+            vec!["HGET", "h"],
+            vec!["HMGET"],
+            vec!["HDEL"],
+            vec!["HEXISTS", "h"],
+            vec!["HLEN"],
+            vec!["HSTRLEN", "h"],
+            vec!["HKEYS"],
+            vec!["HVALS"],
+            vec!["HGETALL"],
+            vec!["HINCRBY", "h", "f"],
+            vec!["HSCAN", "h"],
+        ] {
+            let respuesta = frame(&linea, &store);
+            assert!(
+                respuesta.starts_with(b"-ERR wrong number of arguments"),
+                "aridad aceptada de {linea:?}: {respuesta:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn hscan_rechaza_un_cursor_invalido() {
+        let (_clock, store) = store();
+        let respuesta = frame(&["HSCAN", "h", "no-cursor"], &store);
+        assert!(
+            respuesta.starts_with(b"-ERR invalid cursor"),
+            "respuesta inesperada: {respuesta:?}"
+        );
     }
 }

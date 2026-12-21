@@ -32,6 +32,12 @@ use tokio_util::sync::CancellationToken;
 /// Espera acotada de las esperas de red de los tests.
 pub const TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Base del tiempo Unix del reloj manual: 2023-11-14T22:13:20Z.
+///
+/// Los tests del TTL absoluto calculan sus instantes a partir de esta base,
+/// para que sean deterministas (design.md § 4.6).
+pub const UNIX_BASE_MS: i64 = 1_700_000_000_000;
+
 /// Fuente de variables de entorno en memoria.
 ///
 /// Los tests no dependen del entorno del proceso: el que se prueba es el
@@ -327,5 +333,14 @@ impl Clock for ManualClock {
     fn now(&self) -> Instant {
         let offset = *self.offset.lock().unwrap_or_else(PoisonError::into_inner);
         self.base + offset
+    }
+
+    /// El tiempo Unix avanza en lockstep con el instant.
+    ///
+    /// Sin esto, los tests del TTL absoluto (que habla en instantes Unix)
+    /// se contradirian con el reloj monotono del store (design.md § 4.6).
+    fn unix_now_ms(&self) -> i64 {
+        let offset = *self.offset.lock().unwrap_or_else(PoisonError::into_inner);
+        UNIX_BASE_MS.saturating_add(i64::try_from(offset.as_millis()).unwrap_or(i64::MAX))
     }
 }
